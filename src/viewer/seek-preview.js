@@ -67,8 +67,8 @@ export function createSeekPreview({
   invoke,
   convertFileSrc,
   getArchivePath,
-  peekBlobUrl,
-  peekBlobPromise,
+  peekBlobUrl = null,
+  peekBlobPromise = null,
   getShownEntries,
   makeThumbnail = defaultMakeThumbnail,
   debounceMs = PREVIEW_DEBOUNCE_MS,
@@ -211,13 +211,13 @@ export function createSeekPreview({
     return resolveArchiveThumb(entry);
   }
 
-  function request(entries, onReady, opts = {}) {
+  function request(entries, onReady, { cacheOnly = false } = {}) {
     clearTimer();
     const token = ++requestToken;
     if (!entries.length) return;
 
     const ready = isReady(entries);
-    if (opts.cacheOnly && !ready) return;
+    if (cacheOnly && !ready) return;
 
     const run = () => {
       Promise.all(entries.map((entry) => resolveEntry(entry).catch(() => null))).then((urls) => {

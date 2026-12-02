@@ -1223,7 +1223,7 @@ function applyTipThumbs(urls, token) {
   }
 }
 
-function showImageTip(target, clientX, opts = {}) {
+function showImageTip(target, clientX, { cacheOnly = false } = {}) {
   lastTipClientX = clientX;
   ibTipLabel.textContent = imageSeekLabel(target);
   ibTip.hidden = false;
@@ -1241,7 +1241,7 @@ function showImageTip(target, clientX, opts = {}) {
     ibTipThumbs.hidden = true;
   }
   positionBarTip(ibTip, clientX, ibSeek);
-  seekPreview.request(entries, (urls) => applyTipThumbs(urls, token), opts);
+  seekPreview.request(entries, (urls) => applyTipThumbs(urls, token), { cacheOnly });
 }
 
 ibPrev.addEventListener("click", () => {
