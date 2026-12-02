@@ -68,6 +68,7 @@ export function createSeekPreview({
   convertFileSrc,
   getArchivePath,
   peekBlobUrl,
+  peekBlobPromise,
   getShownEntries,
   makeThumbnail = defaultMakeThumbnail,
   debounceMs = PREVIEW_DEBOUNCE_MS,
@@ -77,8 +78,6 @@ export function createSeekPreview({
   const thumbCache = new Map();
   // 生成中のエントリ（entry -> Promise<string>）。同じページの重複展開を避ける
   const thumbLoading = new Map();
-  // ローカルファイルで一度プレビューしたパス（次回以降は待たずに即表示する）
-  const seenLocal = new Set();
   // 書庫やフォルダの切り替え・再読み込みで増やし、古い読み込み結果を捨てる
   let generation = 0;
   // 最新のホバー要求の番号。別のページへ移ったり隠れたりしたら古い結果を反映しない
@@ -107,7 +106,6 @@ export function createSeekPreview({
     for (const url of thumbCache.values()) URL.revokeObjectURL(url);
     thumbCache.clear();
     thumbLoading.clear();
-    seenLocal.clear();
   }
 
   function cancel() {
@@ -121,7 +119,6 @@ export function createSeekPreview({
       URL.revokeObjectURL(cached);
       thumbCache.delete(entry);
     }
-    seenLocal.delete(entry);
   }
 
   function isReady(entries) {
@@ -129,8 +126,33 @@ export function createSeekPreview({
     if (getArchivePath()) {
       return entries.every((entry) => thumbCache.has(entry));
     }
+    // ローカル画像は WebView キャッシュから追い出されることがあるため、
+    // 現在表示中のページだけを即表示対象にし、他は常にデバウンスを通す
     const shown = getShownEntries();
-    return entries.every((entry) => seenLocal.has(entry) || shown.includes(entry));
+    return entries.every((entry) => shown.includes(entry));
+  }
+
+  async function loadBorrowedUrl(entry) {
+    if (peekBlobPromise) {
+      const pending = peekBlobPromise(entry);
+      if (pending) return pending.catch(() => null);
+    }
+    return peekBlobUrl ? peekBlobUrl(entry) : null;
+  }
+
+  async function thumbFromArchiveRead(archive, entry, gen) {
+    const data = await invoke("read_archive_image", { archive, entry });
+    if (gen !== generation) {
+      throw new Error("書庫が切り替わったためサムネイル読み込みを取りやめました");
+    }
+    const bytes = toBytes(data);
+    const tempUrl = URL.createObjectURL(new Blob([bytes], { type: MIME[extOf(entry)] ?? "" }));
+    try {
+      return await makeThumbnail(tempUrl, THUMB_MAX_PX);
+    } finally {
+      // 元画像の一時 URL はサムネイル化が終わったらすぐ解放し、メモリを圧迫しない
+      URL.revokeObjectURL(tempUrl);
+    }
   }
 
   function resolveArchiveThumb(entry) {
@@ -147,24 +169,25 @@ export function createSeekPreview({
     const archive = getArchivePath();
     const gen = generation;
     const promise = (async () => {
-      // 本体のキャッシュにすでにあるページ（表示中や先読み済み）は再展開しない
-      let srcUrl = peekBlobUrl ? peekBlobUrl(entry) : null;
-      let ownTempUrl = false;
-      if (!srcUrl) {
-        const data = await invoke("read_archive_image", { archive, entry });
-        if (gen !== generation) {
-          throw new Error("書庫が切り替わったためサムネイル読み込みを取りやめました");
-        }
-        const bytes = toBytes(data);
-        srcUrl = URL.createObjectURL(new Blob([bytes], { type: MIME[extOf(entry)] ?? "" }));
-        ownTempUrl = true;
+      // 本体のキャッシュや先読み中のページがあれば再利用し、二重展開を避ける
+      const borrowedUrl = await loadBorrowedUrl(entry);
+      if (gen !== generation) {
+        throw new Error("書庫が切り替わったためサムネイル読み込みを取りやめました");
       }
-      let thumbUrl;
-      try {
-        thumbUrl = await makeThumbnail(srcUrl, THUMB_MAX_PX);
-      } finally {
-        // 元画像の一時 URL はサムネイル化が終わったらすぐ解放し、メモリを圧迫しない
-        if (ownTempUrl) URL.revokeObjectURL(srcUrl);
+      let thumbUrl = null;
+      if (borrowedUrl) {
+        try {
+          thumbUrl = await makeThumbnail(borrowedUrl, THUMB_MAX_PX);
+        } catch {
+          // 縮小中に本体キャッシュから追い出されて解放された場合は自前で読み直す
+          if (gen !== generation) {
+            throw new Error("書庫が切り替わったためサムネイル読み込みを取りやめました");
+          }
+          thumbUrl = null;
+        }
+      }
+      if (!thumbUrl) {
+        thumbUrl = await thumbFromArchiveRead(archive, entry, gen);
       }
       if (gen !== generation) {
         URL.revokeObjectURL(thumbUrl);
@@ -183,16 +206,18 @@ export function createSeekPreview({
 
   function resolveEntry(entry) {
     if (!getArchivePath()) {
-      seenLocal.add(entry);
       return Promise.resolve(convertFileSrc(entry));
     }
     return resolveArchiveThumb(entry);
   }
 
-  function request(entries, onReady) {
+  function request(entries, onReady, opts = {}) {
     clearTimer();
     const token = ++requestToken;
     if (!entries.length) return;
+
+    const ready = isReady(entries);
+    if (opts.cacheOnly && !ready) return;
 
     const run = () => {
       Promise.all(entries.map((entry) => resolveEntry(entry).catch(() => null))).then((urls) => {
@@ -201,7 +226,7 @@ export function createSeekPreview({
       });
     };
 
-    if (isReady(entries) || debounceMs <= 0) {
+    if (ready || debounceMs <= 0) {
       run();
     } else {
       debounceTimer = setTimeout(() => {

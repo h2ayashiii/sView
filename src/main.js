@@ -134,7 +134,7 @@ function shownEntries() {
 }
 
 // ---- 書庫内画像の遅延ロード ----
-const { clearBlobCache, archiveBlobUrl, peekBlobUrl, entrySrc } = createArchiveCache({
+const { clearBlobCache, archiveBlobUrl, peekBlobPromise, entrySrc } = createArchiveCache({
   invoke,
   convertFileSrc,
   getArchivePath: () => archivePath,
@@ -146,7 +146,7 @@ const seekPreview = createSeekPreview({
   invoke,
   convertFileSrc,
   getArchivePath: () => archivePath,
-  peekBlobUrl,
+  peekBlobPromise,
   getShownEntries: shownEntries,
 });
 
@@ -1223,7 +1223,7 @@ function applyTipThumbs(urls, token) {
   }
 }
 
-function showImageTip(target, clientX) {
+function showImageTip(target, clientX, opts = {}) {
   lastTipClientX = clientX;
   ibTipLabel.textContent = imageSeekLabel(target);
   ibTip.hidden = false;
@@ -1241,7 +1241,7 @@ function showImageTip(target, clientX) {
     ibTipThumbs.hidden = true;
   }
   positionBarTip(ibTip, clientX, ibSeek);
-  seekPreview.request(entries, (urls) => applyTipThumbs(urls, token));
+  seekPreview.request(entries, (urls) => applyTipThumbs(urls, token), opts);
 }
 
 ibPrev.addEventListener("click", () => {
@@ -1256,11 +1256,12 @@ ibSeek.addEventListener("pointerdown", () => (imageSeekDragging = true));
 ibSeek.addEventListener("input", () => {
   syncRangeFill(ibSeek);
   const target = imageSeekTarget(Number(ibSeek.value));
-  // 吹き出しはつまみの位置に出す
+  // 吹き出しはつまみの位置に出す。ドラッグ中は本体画面自体が切り替わるため、
+  // 未キャッシュのサムネイルを追加展開して I/O やデコードが競合しないようにする
   const r = ibSeek.getBoundingClientRect();
   const ratio = images.length > 1 ? Number(ibSeek.value) / (images.length - 1) : 0;
   const x = r.left + RANGE_THUMB_PX / 2 + ratio * (r.width - RANGE_THUMB_PX);
-  showImageTip(target, x);
+  showImageTip(target, x, { cacheOnly: true });
   seekImageTo(target);
 });
 // 離したところで終わる。値が変わらなかったときは change が届かないので pointerup で拾う
@@ -1390,6 +1391,7 @@ function stepBook(delta) {
   }
   if (next === index) return;
   index = next;
+  hideImageTip();
   show();
 }
 
@@ -1404,6 +1406,7 @@ function toggleBookMode() {
     return;
   }
   bookMode = !bookMode;
+  hideImageTip();
   // 最後の画像で本モードに入ったときも 2 ページ並ぶよう、最後の見開き（最後の 2 ページ）にする
   if (bookMode) index = Math.min(index, lastSpreadIndex());
   show();
@@ -1414,7 +1417,10 @@ function setBookBinding(binding) {
   if (settings.bookBinding === binding) return;
   settings.bookBinding = binding;
   saveSettings("bookBinding");
-  if (showingBook) show();
+  if (showingBook) {
+    hideImageTip();
+    show();
+  }
 }
 
 async function rescan() {

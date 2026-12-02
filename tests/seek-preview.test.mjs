@@ -44,7 +44,7 @@ describe("previewEntries", () => {
 });
 
 describe("createSeekPreview", () => {
-  it("通常ファイルは convertFileSrc を返し、一度見たページや表示中のページは待たずに返す", async () => {
+  it("通常ファイルは convertFileSrc を返し、表示中以外は常にデバウンスを通す", async () => {
     const preview = createSeekPreview({
       invoke: async () => {
         throw new Error("should not be called");
@@ -65,20 +65,16 @@ describe("createSeekPreview", () => {
     await wait(5);
     assert.deepEqual(shownUrls, ["asset:///img/01.png"]);
 
-    // 未表示のページはデバウンス後に返り、2 回目以降は即座になる
+    // 表示中以外のページはデバウンス後に返り、2 回目もデバウンスを維持する
     assert.equal(preview.isReady(["/img/02.png"]), false);
     let nextUrls = null;
     preview.request(["/img/02.png"], (urls) => {
       nextUrls = urls;
     });
-    await Promise.resolve();
+    await wait(5);
     assert.equal(nextUrls, null);
-    await wait(40);
+    await wait(35);
     assert.deepEqual(nextUrls, ["asset:///img/02.png"]);
-    assert.equal(preview.isReady(["/img/02.png"]), true);
-
-    // evict で未読状態に戻る
-    preview.evict("/img/02.png");
     assert.equal(preview.isReady(["/img/02.png"]), false);
   });
 
@@ -109,12 +105,40 @@ describe("createSeekPreview", () => {
       const second = await new Promise((resolve) => preview.request(["01.jpg"], resolve));
       assert.deepEqual(second, first);
       assert.equal(invokes, 1);
+
+      // cacheOnly はキャッシュ済みなら返し、未キャッシュなら IPC を発行しない
+      let cacheOnlyHit = null;
+      preview.request(
+        ["01.jpg"],
+        (u) => {
+          cacheOnlyHit = u;
+        },
+        { cacheOnly: true }
+      );
+      await wait(5);
+      assert.deepEqual(cacheOnlyHit, first);
+
+      let cacheOnlyMiss = false;
+      preview.request(
+        ["02.jpg"],
+        () => {
+          cacheOnlyMiss = true;
+        },
+        { cacheOnly: true }
+      );
+      await wait(10);
+      assert.equal(cacheOnlyMiss, false);
+      assert.equal(invokes, 1);
     });
   });
 
-  it("peekBlobUrl にヒットした書庫画像は再展開せず、元の blob URL も解放しない", async () => {
+  it("peekBlobPromise の進行中読み込みに合流し、借りた URL が失敗したら自前読み込みへフォールバックする", async () => {
     await withMockBlobUrls(async ({ revoked, nextThumb }) => {
       let invokes = 0;
+      let resolveInFlight;
+      const inFlight = new Promise((r) => {
+        resolveInFlight = r;
+      });
       const preview = createSeekPreview({
         invoke: async () => {
           invokes++;
@@ -122,19 +146,31 @@ describe("createSeekPreview", () => {
         },
         convertFileSrc: (p) => `asset://${p}`,
         getArchivePath: () => "/books/sample.cbz",
-        peekBlobUrl: (entry) => (entry === "01.jpg" ? "blob:existing-1" : null),
-        getShownEntries: () => ["01.jpg"],
+        peekBlobPromise: (entry) => {
+          if (entry === "01.jpg") return inFlight;
+          if (entry === "02.jpg") return Promise.resolve("blob:revoked-2");
+          return null;
+        },
+        getShownEntries: () => [],
         makeThumbnail: async (src) => {
-          assert.equal(src, "blob:existing-1");
+          if (src === "blob:revoked-2") throw new Error("revoked");
           return nextThumb();
         },
         debounceMs: 0,
       });
 
-      const urls = await new Promise((resolve) => preview.request(["01.jpg"], resolve));
+      // 01.jpg は進行中の Promise に合流するため IPC を追加発行せず、元の URL も解放しない
+      const p1 = new Promise((resolve) => preview.request(["01.jpg"], resolve));
+      resolveInFlight("blob:existing-1");
+      const urls1 = await p1;
       assert.equal(invokes, 0);
-      assert.match(urls[0], /^blob:thumb-/);
+      assert.match(urls1[0], /^blob:thumb-/);
       assert.deepEqual(revoked, []);
+
+      // 02.jpg は借りた URL の縮小に失敗した場合、read_archive_image で読み直して成功する
+      const urls2 = await new Promise((resolve) => preview.request(["02.jpg"], resolve));
+      assert.equal(invokes, 1);
+      assert.match(urls2[0], /^blob:thumb-/);
     });
   });
 
@@ -201,6 +237,7 @@ describe("createSeekPreview", () => {
       preview.request(["slow.jpg"], () => {
         lateCalled = true;
       });
+      await wait(5);
       preview.clear();
       assert.ok(revoked.includes(u2));
       assert.ok(revoked.includes(u3));

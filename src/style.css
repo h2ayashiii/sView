@@ -480,6 +480,7 @@ body {
 
 /* スライダーの吹き出し: サムネイルプレビューと番号・ファイル名を縦に並べる */
 #ib-tip {
+  width: max-content;
   max-width: 100%;
   padding: 5px 7px;
   border-radius: 6px;
@@ -507,7 +508,7 @@ body {
 
 #ib-tip-thumbs img {
   display: block;
-  max-width: min(160px, 100%);
+  max-width: min(160px, calc(100vw - 38px));
   max-height: min(128px, calc(100vh - 130px));
   width: auto;
   height: auto;
@@ -521,7 +522,7 @@ body {
 
 /* 本モードの見開きプレビューでは 2 枚並べてもカード幅に収める */
 #ib-tip-thumbs.spread img {
-  max-width: min(112px, calc(50% - 1px));
+  max-width: min(112px, calc((100vw - 40px) / 2));
 }
 
 /* ファイル名が長くてもカードの幅に収める */
