@@ -14,14 +14,18 @@ export function syncRangeFill(input) {
 
 // anchor（シークバー / 音量つまみ / 画像の位置のスライダー）のすぐ上、横は clientX に合わせる
 // （吹き出しを入れているカードからははみ出さない）
-export function showBarTip(tip, text, clientX, anchor) {
-  tip.textContent = text;
-  tip.hidden = false;
+export function positionBarTip(tip, clientX, anchor) {
   const card = tip.parentElement.getBoundingClientRect();
   const half = tip.offsetWidth / 2;
   const x = Math.min(card.width - half, Math.max(half, clientX - card.left));
   tip.style.left = `${x}px`;
   tip.style.top = `${anchor.getBoundingClientRect().top - card.top - tip.offsetHeight - 4}px`;
+}
+
+export function showBarTip(tip, text, clientX, anchor) {
+  tip.textContent = text;
+  tip.hidden = false;
+  positionBarTip(tip, clientX, anchor);
 }
 
 export function rangeRatioAt(input, clientX) {

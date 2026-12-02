@@ -63,6 +63,10 @@ export function createArchiveCache({ invoke, convertFileSrc, getArchivePath, get
     return promise;
   }
 
+  function peekBlobUrl(entry) {
+    return blobCache.get(entry) ?? null;
+  }
+
   async function entrySrc(entry) {
     return getArchivePath() ? archiveBlobUrl(entry) : convertFileSrc(entry);
   }
@@ -71,6 +75,7 @@ export function createArchiveCache({ invoke, convertFileSrc, getArchivePath, get
     clearBlobCache,
     trimBlobCache,
     archiveBlobUrl,
+    peekBlobUrl,
     entrySrc,
   };
 }

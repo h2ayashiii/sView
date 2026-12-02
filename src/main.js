@@ -19,8 +19,15 @@ import {
   toBytes,
   VIDEO_EXT_FILTER,
 } from "./viewer/media-types.js";
+import { createSeekPreview, previewEntries } from "./viewer/seek-preview.js";
 import { createSubtitleController } from "./viewer/subtitles.js";
-import { RANGE_THUMB_PX, rangeRatioAt, showBarTip, syncRangeFill } from "./viewer/tooltips.js";
+import {
+  positionBarTip,
+  RANGE_THUMB_PX,
+  rangeRatioAt,
+  showBarTip,
+  syncRangeFill,
+} from "./viewer/tooltips.js";
 import { createWheelController, WHEEL_SEEK_S } from "./viewer/wheel.js";
 
 // sView - minimal frameless image viewer
@@ -53,6 +60,10 @@ const ibPrev = /** @type {HTMLButtonElement} */ (document.getElementById("ib-pre
 const ibNext = /** @type {HTMLButtonElement} */ (document.getElementById("ib-next"));
 const ibSeek = /** @type {HTMLInputElement} */ (document.getElementById("ib-seek"));
 const ibTip = document.getElementById("ib-tip");
+const ibTipThumbs = document.getElementById("ib-tip-thumbs");
+const ibTipImgA = /** @type {HTMLImageElement} */ (document.getElementById("ib-tip-img-a"));
+const ibTipImgB = /** @type {HTMLImageElement} */ (document.getElementById("ib-tip-img-b"));
+const ibTipLabel = document.getElementById("ib-tip-label");
 const audioBox = document.getElementById("audio");
 const artwork = /** @type {HTMLImageElement} */ (document.getElementById("artwork"));
 const audioArt = document.getElementById("audio-art");
@@ -123,10 +134,19 @@ function shownEntries() {
 }
 
 // ---- 書庫内画像の遅延ロード ----
-const { clearBlobCache, archiveBlobUrl, entrySrc } = createArchiveCache({
+const { clearBlobCache, archiveBlobUrl, peekBlobUrl, entrySrc } = createArchiveCache({
   invoke,
   convertFileSrc,
   getArchivePath: () => archivePath,
+  getShownEntries: shownEntries,
+});
+
+// ---- スライダーのサムネイルプレビュー ----
+const seekPreview = createSeekPreview({
+  invoke,
+  convertFileSrc,
+  getArchivePath: () => archivePath,
+  peekBlobUrl,
   getShownEntries: shownEntries,
 });
 
@@ -1131,8 +1151,97 @@ function seekImageTo(i) {
   imageSeekTimer = setTimeout(flush, IMAGE_SEEK_INTERVAL_MS);
 }
 
+let lastTipKey = null;
+let lastTipClientX = 0;
+let tipRenderToken = 0;
+
+function clearTipImg(el) {
+  el.hidden = true;
+  el.onload = null;
+  el.onerror = null;
+  el.removeAttribute("src");
+}
+
 function hideImageTip() {
   ibTip.hidden = true;
+  ibTipThumbs.hidden = true;
+  clearTipImg(ibTipImgA);
+  clearTipImg(ibTipImgB);
+  lastTipKey = null;
+  tipRenderToken++;
+  seekPreview.cancel();
+}
+
+function applyTipThumbs(urls, token) {
+  if (token !== tipRenderToken || ibTip.hidden) return;
+  const valid = urls.filter((u) => typeof u === "string" && u.length > 0);
+  if (!valid.length) {
+    ibTipThumbs.hidden = true;
+    clearTipImg(ibTipImgA);
+    clearTipImg(ibTipImgB);
+    positionBarTip(ibTip, lastTipClientX, ibSeek);
+    return;
+  }
+  const slots = [ibTipImgA, ibTipImgB];
+  ibTipThumbs.classList.toggle("spread", valid.length > 1);
+  let pending = valid.length;
+  let loaded = 0;
+  const finish = () => {
+    if (token !== tipRenderToken || ibTip.hidden) return;
+    pending--;
+    if (pending > 0) return;
+    ibTipThumbs.hidden = loaded === 0;
+    positionBarTip(ibTip, lastTipClientX, ibSeek);
+  };
+  for (let i = 0; i < slots.length; i++) {
+    const el = slots[i];
+    const url = valid[i] ?? null;
+    if (!url) {
+      clearTipImg(el);
+      continue;
+    }
+    el.hidden = false;
+    // すでに同じ URL が読み込み済みなら onload が再発火しないため即完了扱いにする
+    if (el.getAttribute("src") === url && el.complete && el.naturalWidth > 0) {
+      el.onload = null;
+      el.onerror = null;
+      loaded++;
+      finish();
+      continue;
+    }
+    el.onload = () => {
+      if (token !== tipRenderToken) return;
+      loaded++;
+      finish();
+    };
+    el.onerror = () => {
+      if (token !== tipRenderToken) return;
+      el.hidden = true;
+      finish();
+    };
+    el.src = url;
+  }
+}
+
+function showImageTip(target, clientX) {
+  lastTipClientX = clientX;
+  ibTipLabel.textContent = imageSeekLabel(target);
+  ibTip.hidden = false;
+  const entries = previewEntries(images, target, showingBook, settings.bookBinding);
+  const key = `${archivePath ?? ""}\0${entries.join("\0")}`;
+  if (key === lastTipKey) {
+    positionBarTip(ibTip, clientX, ibSeek);
+    return;
+  }
+  lastTipKey = key;
+  const token = ++tipRenderToken;
+  // 別のページへ移ったら、未キャッシュのときだけ前のサムネイルを隠して紛らわしさを防ぐ
+  // （キャッシュ済みなら直後に差し替わるため、高さがガタつかないようそのままにする）
+  if (!seekPreview.isReady(entries)) {
+    ibTipThumbs.hidden = true;
+  }
+  positionBarTip(ibTip, clientX, ibSeek);
+  seekPreview.request(entries, (urls) => applyTipThumbs(urls, token));
 }
 
 ibPrev.addEventListener("click", () => {
@@ -1151,7 +1260,7 @@ ibSeek.addEventListener("input", () => {
   const r = ibSeek.getBoundingClientRect();
   const ratio = images.length > 1 ? Number(ibSeek.value) / (images.length - 1) : 0;
   const x = r.left + RANGE_THUMB_PX / 2 + ratio * (r.width - RANGE_THUMB_PX);
-  showBarTip(ibTip, imageSeekLabel(target), x, ibSeek);
+  showImageTip(target, x);
   seekImageTo(target);
 });
 // 離したところで終わる。値が変わらなかったときは change が届かないので pointerup で拾う
@@ -1167,7 +1276,7 @@ window.addEventListener("pointerup", () => {
 ibSeek.addEventListener("pointermove", (e) => {
   if (imageSeekDragging || images.length < 2) return;
   const i = Math.round(rangeRatioAt(ibSeek, e.clientX) * (images.length - 1));
-  showBarTip(ibTip, imageSeekLabel(imageSeekTarget(i)), e.clientX, ibSeek);
+  showImageTip(imageSeekTarget(i), e.clientX);
 });
 ibSeek.addEventListener("pointerleave", () => {
   if (!imageSeekDragging) hideImageTip();
@@ -1185,6 +1294,10 @@ async function openPath(path, opts = {}) {
       depth: opts.depth ?? null,
     });
     if (res.archive !== archivePath) clearBlobCache();
+    if ((res.archive ?? null) !== archivePath || (res.dir ?? null) !== folderPath) {
+      hideImageTip();
+      seekPreview.clear();
+    }
     archivePath = res.archive ?? null;
     folderPath = res.dir ?? null;
     listKind = res.kind ?? null;
@@ -1208,6 +1321,8 @@ async function openPath(path, opts = {}) {
 // 表示できる画像が無くなったときに、起動直後と同じ「ドロップ待ち」の姿へ戻す
 function clearView() {
   showToken++;
+  hideImageTip();
+  seekPreview.clear();
   images = [];
   index = -1;
   unloadVideo();
@@ -1304,6 +1419,7 @@ function setBookBinding(binding) {
 
 async function rescan() {
   if (index < 0 || !images.length) return;
+  seekPreview.clear();
   if (archivePath) {
     // 書庫の中身が差し替わっている可能性があるのでキャッシュを捨てて開き直す。
     // 読み込み途中の表示は取りやめる（取りやめた読み込みのエラーを出さない）
@@ -1449,6 +1565,7 @@ async function deleteCurrent() {
   // 送っている間に監視の読み直しで一覧が作り直されていることがあるので、位置は取り直す
   // （元の位置のまま外すと、別のファイルを一覧から外してしまう）。
   // 見つからなければ、読み直しで既に外れていて表示も移っている
+  seekPreview.evict(path);
   const at = images.indexOf(path);
   if (at >= 0) {
     const wasShown = at === index;

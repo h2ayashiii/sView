@@ -31,7 +31,7 @@ globs: "src/main.js, src/mkv-player.js, src/viewer/*.js, src/index.html, src/sty
   menu position is held in `rightPress.menuAt` and opened on mouseup, on Windows `suppressMenu`
   drops the following `contextmenu`. Images get their own card, `#imagebar` (`‹` / `›` + a slider
   over the list, `ib-*`), at the same spot as `#videobar` (both `.ctlbar`); it shows when the app
-  is neither `.video` / `.audio` nor `.no-image`. Slider moves go through `seekImageTo`, which
+  is neither `.video` / `.audio` nor `.no-image`. Hovering or dragging `#ib-seek` shows a thumbnail preview alongside the page number and filename inside `#ib-tip` (`src/viewer/seek-preview.js`, debounced by `PREVIEW_DEBOUNCE_MS` for uncached entries, immediate when cached or already shown, showing both pages ordered by `bookBinding` in book mode; archive entries are downscaled via canvas into a separate LRU blob cache `THUMB_CACHE_MAX` without evicting `archive-cache.js` and reuse `peekBlobUrl` when available). Slider moves go through `seekImageTo`, which
   updates the chrome at once but throttles `show()` (`IMAGE_SEEK_INTERVAL_MS`) so an archive is not
   read per pixel; in book mode `imageSeekTarget` keeps the spread's parity. `setFitMode` leaves `#stage` without
   `data-tauri-drag-region` while a video is shown — with it, the OS move loop starts on mousedown and
