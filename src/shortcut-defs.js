@@ -141,10 +141,7 @@ const VIEWER_KEY_MAP = {
  * @param {{ isMac: boolean, showingMedia: boolean, showingVideo?: boolean, showingBook: boolean }} ctx
  * @returns {{ action: string, preventDefault: boolean } | null}
  */
-export function resolveShortcutAction(
-  e,
-  { isMac, showingMedia, showingVideo = false, showingBook }
-) {
+export function resolveShortcutAction(e, { isMac, showingMedia, showingVideo, showingBook }) {
   // 設定を開くショートカット（macOS: Command + , / その他: Ctrl + ,）
   if (e.key === "," && (isMac ? e.metaKey : e.ctrlKey) && !e.altKey) {
     return { action: "openSettings", preventDefault: true };

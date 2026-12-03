@@ -339,12 +339,8 @@ export class MkvPlayer {
     if (this.closed || this.seekTarget !== null) return;
     // 変換モードでバッファ先頭の少し手前へ戻るとき（コマ戻しなど）は、0.15 秒手前から変換して
     // 1 断片目（0.25 秒）に目標位置と直前の数コマをまとめて収め、1 コマごとの再デコードを防ぐ
-    const steppingBack =
-      this.info?.transcoded &&
-      prevStart !== null &&
-      target < prevStart &&
-      prevStart - target <= 0.2;
-    const seekTime = steppingBack ? Math.max(0, target - 0.15) : target;
+    const nearStart = prevStart !== null && target < prevStart && prevStart - target <= 0.2;
+    const seekTime = this.info?.transcoded && nearStart ? Math.max(0, target - 0.15) : target;
     await window.__TAURI__.core.invoke("mkv_seek", { id: this.id, time: seekTime });
     this.readCanceled = false;
     this.eof = false;
