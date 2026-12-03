@@ -38,24 +38,12 @@ describe("detectImageMime", () => {
     assert.equal(detectImageMime(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d])), "image/png");
     assert.equal(detectImageMime(new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39])), "image/gif");
     assert.equal(detectImageMime(new Uint8Array([0x42, 0x4d, 0x00, 0x00])), "image/bmp");
-    assert.equal(
-      detectImageMime(
-        new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])
-      ),
-      "image/webp"
-    );
-    assert.equal(
-      detectImageMime(
-        new Uint8Array([0, 0, 0, 0x20, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66])
-      ),
-      "image/avif"
-    );
-    assert.equal(
-      detectImageMime(
-        new Uint8Array([0, 0, 0, 0x20, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63])
-      ),
-      "image/heic"
-    );
+    const webp = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]);
+    const avif = new Uint8Array([0, 0, 0, 0x20, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66]);
+    const heic = new Uint8Array([0, 0, 0, 0x20, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63]);
+    assert.equal(detectImageMime(webp), "image/webp");
+    assert.equal(detectImageMime(avif), "image/avif");
+    assert.equal(detectImageMime(heic), "image/heic");
   });
 
   it("不明なデータや短すぎるバイト列には空文字を返す", () => {
@@ -80,26 +68,22 @@ describe("createMediaSessionController", () => {
       artworkSrc: "blob:cover",
       artworkType: "image/jpeg",
     });
-    assert.deepEqual(
-      { ...session.metadata },
-      {
-        title: "Track 1",
-        artist: "Artist A",
-        album: "Album X",
-        artwork: [{ src: "blob:cover", type: "image/jpeg" }],
-      }
-    );
+    const meta1 = { ...session.metadata };
+    assert.deepEqual(meta1, {
+      title: "Track 1",
+      artist: "Artist A",
+      album: "Album X",
+      artwork: [{ src: "blob:cover", type: "image/jpeg" }],
+    });
 
     ctrl.clearArtwork();
-    assert.deepEqual(
-      { ...session.metadata },
-      {
-        title: "Track 1",
-        artist: "Artist A",
-        album: "Album X",
-        artwork: [],
-      }
-    );
+    const meta2 = { ...session.metadata };
+    assert.deepEqual(meta2, {
+      title: "Track 1",
+      artist: "Artist A",
+      album: "Album X",
+      artwork: [],
+    });
 
     ctrl.updateMetadata({
       title: "Track 2",
