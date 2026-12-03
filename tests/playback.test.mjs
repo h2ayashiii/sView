@@ -3,8 +3,8 @@ import { describe, it } from "node:test";
 
 import {
   DEFAULT_PLAYBACK_RATE,
-  formatPlaybackRate,
   FRAME_STEP_S,
+  formatPlaybackRate,
   isDefaultPlaybackRate,
   nextFrameTime,
   PLAYBACK_RATES,
