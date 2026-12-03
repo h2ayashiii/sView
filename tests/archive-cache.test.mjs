@@ -101,4 +101,51 @@ describe("archive-cache", () => {
       assert.match(await cache.entrySrc("a.png"), /^blob:mock-/);
     });
   });
+
+  it("peekBlobUrl はキャッシュ済みのエントリだけを副作用なしで返す", async () => {
+    await withMockBlobUrls(async () => {
+      let invokes = 0;
+      const cache = createArchiveCache({
+        invoke: async () => {
+          invokes++;
+          return new Uint8Array([1]).buffer;
+        },
+        convertFileSrc: (p) => `asset://${p}`,
+        getArchivePath: () => "/books/a.zip",
+        getShownEntries: () => [],
+      });
+
+      assert.equal(cache.peekBlobUrl("01.png"), null);
+      assert.equal(invokes, 0);
+
+      const url = await cache.archiveBlobUrl("01.png");
+      assert.equal(cache.peekBlobUrl("01.png"), url);
+      assert.equal(invokes, 1);
+
+      cache.clearBlobCache();
+      assert.equal(cache.peekBlobUrl("01.png"), null);
+    });
+  });
+
+  it("peekBlobPromise は読み込み中の Promise とキャッシュ済みの両方を返す", async () => {
+    await withMockBlobUrls(async () => {
+      let resolveInvoke;
+      const cache = createArchiveCache({
+        invoke: () => new Promise((r) => (resolveInvoke = r)),
+        convertFileSrc: (p) => `asset://${p}`,
+        getArchivePath: () => "/books/a.zip",
+        getShownEntries: () => [],
+      });
+
+      assert.equal(cache.peekBlobPromise("01.png"), null);
+
+      const loading = cache.archiveBlobUrl("01.png");
+      const peeked = cache.peekBlobPromise("01.png");
+      assert.equal(peeked, loading);
+
+      resolveInvoke(new Uint8Array([1]).buffer);
+      const url = await loading;
+      assert.equal(await cache.peekBlobPromise("01.png"), url);
+    });
+  });
 });

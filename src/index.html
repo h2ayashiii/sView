@@ -74,8 +74,14 @@
            左右に前後の画像へのボタン、中央に一覧の中の位置を選ぶスライダー。
            ウィンドウのドラッグ領域にはしない（スライダーの操作がウィンドウの移動にならないように） -->
       <div id="imagebar" class="ctlbar">
-        <!-- スライダーにカーソルを乗せたときの番号・ファイル名の表示 -->
-        <div id="ib-tip" class="ctl-tip" hidden></div>
+        <!-- スライダーにカーソルを乗せたときのサムネイルプレビューと番号・ファイル名の表示 -->
+        <div id="ib-tip" class="ctl-tip" hidden>
+          <div id="ib-tip-thumbs" hidden>
+            <img id="ib-tip-img-a" alt="" draggable="false" decoding="async" />
+            <img id="ib-tip-img-b" alt="" draggable="false" decoding="async" hidden />
+          </div>
+          <span id="ib-tip-label"></span>
+        </div>
         <button id="ib-prev" class="vb" type="button" title="前の画像 (←)" aria-label="前の画像">
           <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M6.5 1.5L3 5l3.5 3.5" /></svg>
         </button>
