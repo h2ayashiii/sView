@@ -1151,7 +1151,10 @@ function seekImageTo(i) {
   imageSeekTimer = setTimeout(flush, IMAGE_SEEK_INTERVAL_MS);
 }
 
+// style.css の @media (max-height: 220px) と揃える（この高さ以下ではサムネイルを出さない）
+const TIP_THUMB_MIN_WINDOW_HEIGHT = 220;
 let lastTipKey = null;
+let lastTipRequested = false;
 let lastTipClientX = 0;
 let tipRenderToken = 0;
 
@@ -1168,6 +1171,7 @@ function hideImageTip() {
   clearTipImg(ibTipImgA);
   clearTipImg(ibTipImgB);
   lastTipKey = null;
+  lastTipRequested = false;
   tipRenderToken++;
   seekPreview.cancel();
 }
@@ -1227,21 +1231,40 @@ function showImageTip(target, clientX, { cacheOnly = false } = {}) {
   lastTipClientX = clientX;
   ibTipLabel.textContent = imageSeekLabel(target);
   ibTip.hidden = false;
+  // ウィンドウの高さが小さいときはサムネイルを出さないため、読み込み自体をスキップする
+  if (window.innerHeight <= TIP_THUMB_MIN_WINDOW_HEIGHT) {
+    if (lastTipKey !== null) {
+      lastTipKey = null;
+      lastTipRequested = false;
+      tipRenderToken++;
+      seekPreview.cancel();
+    }
+    ibTipThumbs.hidden = true;
+    positionBarTip(ibTip, clientX, ibSeek);
+    return;
+  }
   const entries = previewEntries(images, target, showingBook, settings.bookBinding);
+  const ready = seekPreview.isReady(entries);
+  const willRequest = !cacheOnly || ready;
   const key = `${archivePath ?? ""}\0${entries.join("\0")}`;
-  if (key === lastTipKey) {
+  if (key === lastTipKey && (lastTipRequested || !willRequest)) {
     positionBarTip(ibTip, clientX, ibSeek);
     return;
   }
   lastTipKey = key;
+  lastTipRequested = willRequest;
   const token = ++tipRenderToken;
   // 別のページへ移ったら、未キャッシュのときだけ前のサムネイルを隠して紛らわしさを防ぐ
   // （キャッシュ済みなら直後に差し替わるため、高さがガタつかないようそのままにする）
-  if (!seekPreview.isReady(entries)) {
+  if (!ready) {
     ibTipThumbs.hidden = true;
   }
   positionBarTip(ibTip, clientX, ibSeek);
-  seekPreview.request(entries, (urls) => applyTipThumbs(urls, token), { cacheOnly });
+  if (willRequest) {
+    seekPreview.request(entries, (urls) => applyTipThumbs(urls, token), { cacheOnly });
+  } else {
+    seekPreview.cancel();
+  }
 }
 
 ibPrev.addEventListener("click", () => {
