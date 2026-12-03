@@ -192,6 +192,10 @@ export class MkvPlayer {
       mediaSource.addEventListener("sourceopen", resolve, { once: true })
     );
     this.video.src = url;
+    if (this.options.playbackRate != null) {
+      this.video.defaultPlaybackRate = this.options.playbackRate;
+      this.video.playbackRate = this.options.playbackRate;
+    }
     this.options.play?.();
     await opened;
     URL.revokeObjectURL(url);
@@ -305,20 +309,27 @@ export class MkvPlayer {
     return inter.length ? inter : v;
   }
 
-  // バッファを空にせず続きを読めば追いつけるシーク先かを返す
+  // バッファを空にせず続きを読めば追いつけるシーク先かを返す。
+  // 先頭フレームが 0 秒より少し後ろにある動画で 0 秒へ戻したとき（r.start <= 0.1）だけはバッファ内とみなす
   canContinueFromBuffer(target) {
     if (this.readCanceled) return false;
     const ranges = this.playableRanges();
     if (!ranges.length) return false;
-    const last = ranges[ranges.length - 1];
-    if (target >= last.start - 0.1 && target < last.end) return true;
+    for (const r of ranges) {
+      const floor = r.start <= 0.1 ? 0 : r.start;
+      if (target >= floor && target < r.end) return true;
+    }
     if (this.eof) return false;
+    const last = ranges[ranges.length - 1];
+    const floor = last.start <= 0.1 ? 0 : last.start;
     // 変換時は数秒先まで全部エンコードして待つよりシークし直した方が速いので 1 秒以内にする
     const maxAhead = this.info?.transcoded ? 1 : MKV_CONTINUE_S;
-    return target >= last.start - 0.1 && target <= last.end + maxAhead;
+    return target >= floor && target <= last.end + maxAhead;
   }
 
   async seek(target) {
+    const prevRanges = this.playableRanges();
+    const prevStart = prevRanges.length ? prevRanges[0].start : null;
     this.seekTarget = null;
     if (this.canContinueFromBuffer(target)) {
       this.nudgeGap(false);
@@ -326,7 +337,15 @@ export class MkvPlayer {
     }
     await this.remove(0, Infinity);
     if (this.closed || this.seekTarget !== null) return;
-    await window.__TAURI__.core.invoke("mkv_seek", { id: this.id, time: target });
+    // 変換モードでバッファ先頭の少し手前へ戻るとき（コマ戻しなど）は、0.15 秒手前から変換して
+    // 1 断片目（0.25 秒）に目標位置と直前の数コマをまとめて収め、1 コマごとの再デコードを防ぐ
+    const steppingBack =
+      this.info?.transcoded &&
+      prevStart !== null &&
+      target < prevStart &&
+      prevStart - target <= 0.2;
+    const seekTime = steppingBack ? Math.max(0, target - 0.15) : target;
+    await window.__TAURI__.core.invoke("mkv_seek", { id: this.id, time: seekTime });
     this.readCanceled = false;
     this.eof = false;
     this.afterReset = true;

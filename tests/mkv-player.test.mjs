@@ -226,4 +226,37 @@ describe("MkvPlayer", () => {
     player.nudgeGap(false);
     assert.equal(video.currentTime, 2.0);
   });
+
+  it("途中区間の先頭から 1 コマ戻したとき前へ押し戻さず再シークし、変換モードは少し手前から変換する", async () => {
+    const seeks = [];
+    globalThis.window = /** @type {any} */ ({
+      __TAURI__: {
+        core: {
+          invoke(cmd, args) {
+            if (cmd === "mkv_seek") seeks.push(args.time);
+            return Promise.resolve(args.time);
+          },
+        },
+      },
+    });
+    try {
+      const video = { currentTime: 49.97 };
+      const player = new MkvPlayer(video, "/tmp/sample.mp4");
+      player.id = 3;
+      player.info = { transcoded: true };
+      const vBuf = makeFakeSourceBuffer();
+      vBuf.buffered = makeRanges([[50.0, 52.0]]);
+      player.sourceBuffer = vBuf;
+
+      // 50.0 秒始まりのバッファに対して 49.97 秒（約 1 コマ手前）は未バッファ扱いになる
+      assert.equal(player.canContinueFromBuffer(49.97), false);
+      await player.seek(49.97);
+      // 50.001 秒へ押し戻されず、0.15 秒手前（49.82 秒）へシークして直前の数コマをまとめて確保する
+      assert.equal(video.currentTime, 49.97);
+      assert.equal(seeks.length, 1);
+      assert.ok(Math.abs(seeks[0] - 49.82) < 1e-6);
+    } finally {
+      delete globalThis.window;
+    }
+  });
 });
