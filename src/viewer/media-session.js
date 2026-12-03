@@ -3,16 +3,16 @@
 // macOS のコントロールセンター（再生中ウィジェット）、キーボードの物理メディアキーから
 // 再生 / 一時停止・前後トラック・シークを操作できるようにする。
 
-const ALL_ACTIONS = /** @type {const} */ ([
+const STATIC_ACTIONS = /** @type {const} */ ([
   "play",
   "pause",
   "stop",
-  "previoustrack",
-  "nexttrack",
   "seekbackward",
   "seekforward",
   "seekto",
 ]);
+
+const ALL_ACTIONS = /** @type {const} */ ([...STATIC_ACTIONS, "previoustrack", "nexttrack"]);
 
 /**
  * 画像バイト列の先頭（マジックバイト）から MIME タイプを判定する。
@@ -30,6 +30,15 @@ export function detectImageMime(bytes) {
     return "image/gif";
   }
   if (bytes[0] === 0x42 && bytes[1] === 0x4d) return "image/bmp";
+  if (bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && bytes[3] === 0x00) {
+    return "image/x-icon";
+  }
+  if (
+    (bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00) ||
+    (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a)
+  ) {
+    return "image/tiff";
+  }
   if (
     bytes.length >= 12 &&
     bytes[0] === 0x52 &&
@@ -52,13 +61,18 @@ export function detectImageMime(bytes) {
   ) {
     const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
     if (brand === "avif" || brand === "avis") return "image/avif";
-    if (brand === "heic" || brand === "heix" || brand === "mif1") return "image/heic";
+    if (brand === "heic" || brand === "heix" || brand === "hevc" || brand === "hevx") {
+      return "image/heic";
+    }
+    if (brand === "mif1" || brand === "msf1") return "image/heif";
   }
   return "";
 }
 
 /**
  * navigator.mediaSession のメタデータ・再生状態・アクションハンドラをまとめて管理する。
+ * 画像閲覧中や別ウィンドウ（macOS マルチウィンドウ）で不要な WebView IPC が走らないよう、
+ * 非アクティブ時は navigator.mediaSession に一切触れない。
  * @param {{
  *   mediaSession?: MediaSession | null,
  *   MediaMetadataCtor?: typeof MediaMetadata | null,
@@ -86,6 +100,31 @@ export function createMediaSessionController({
 } = {}) {
   /** @type {{ title: string, artist: string, album: string } | null} */
   let lastMetadata = null;
+  let sessionDirty = false;
+  let actionsRegistered = false;
+  /** @type {boolean | null} */
+  let prevEnabled = null;
+  /** @type {boolean | null} */
+  let nextEnabled = null;
+  let hasPositionState = false;
+
+  /** @type {Record<(typeof STATIC_ACTIONS)[number], MediaSessionActionHandler>} */
+  const staticHandlers = {
+    play: () => onPlay?.(),
+    pause: () => onPause?.(),
+    stop: () => onStop?.(),
+    seekbackward: (details) => {
+      onSeekBy?.(-(details?.seekOffset || seekStep));
+    },
+    seekforward: (details) => {
+      onSeekBy?.(details?.seekOffset || seekStep);
+    },
+    seekto: (details) => {
+      if (Number.isFinite(details?.seekTime)) onSeekTo?.(details.seekTime);
+    },
+  };
+  const handlePrev = () => onPrev?.();
+  const handleNext = () => onNext?.();
 
   /**
    * @param {MediaSessionAction} action
@@ -101,6 +140,8 @@ export function createMediaSessionController({
   }
 
   function clearPositionState() {
+    if (!hasPositionState) return;
+    hasPositionState = false;
     if (!mediaSession || typeof mediaSession.setPositionState !== "function") return;
     try {
       mediaSession.setPositionState();
@@ -121,6 +162,7 @@ export function createMediaSessionController({
     artworkType = "",
   } = {}) {
     if (!mediaSession) return;
+    sessionDirty = true;
     lastMetadata = { title, artist, album };
     if (!MediaMetadataCtor) return;
     /** @type {MediaImage[]} */
@@ -142,30 +184,34 @@ export function createMediaSessionController({
   }
 
   /**
-   * 物理メディアキー・OS コントロールのハンドラを現在の状態に合わせて登録 / 解除する。
+   * 物理メディアキー・OS コントロールのハンドラを現在の状態に合わせて差分更新する。
    * 前後のトラックが無いときは null を渡し、OS 側のボタンを無効表示にする。
    * @param {{ active: boolean, canPrev?: boolean, canNext?: boolean }} state
    */
   function updateActions({ active, canPrev = false, canNext = false }) {
     if (!mediaSession) return;
     if (!active) {
+      if (!actionsRegistered) return;
       for (const action of ALL_ACTIONS) setHandler(action, null);
+      actionsRegistered = false;
+      prevEnabled = null;
+      nextEnabled = null;
       return;
     }
-    setHandler("play", () => onPlay?.());
-    setHandler("pause", () => onPause?.());
-    setHandler("stop", () => onStop?.());
-    setHandler("previoustrack", canPrev ? () => onPrev?.() : null);
-    setHandler("nexttrack", canNext ? () => onNext?.() : null);
-    setHandler("seekbackward", (details) => {
-      onSeekBy?.(-(details?.seekOffset || seekStep));
-    });
-    setHandler("seekforward", (details) => {
-      onSeekBy?.(details?.seekOffset || seekStep);
-    });
-    setHandler("seekto", (details) => {
-      if (Number.isFinite(details?.seekTime)) onSeekTo?.(details.seekTime);
-    });
+    if (!actionsRegistered) {
+      for (const action of STATIC_ACTIONS) setHandler(action, staticHandlers[action]);
+      actionsRegistered = true;
+    }
+    const nextPrev = Boolean(canPrev);
+    if (prevEnabled !== nextPrev) {
+      setHandler("previoustrack", nextPrev ? handlePrev : null);
+      prevEnabled = nextPrev;
+    }
+    const nextNext = Boolean(canNext);
+    if (nextEnabled !== nextNext) {
+      setHandler("nexttrack", nextNext ? handleNext : null);
+      nextEnabled = nextNext;
+    }
   }
 
   /**
@@ -181,11 +227,14 @@ export function createMediaSessionController({
   }) {
     if (!mediaSession) return;
     if (!active) {
-      mediaSession.playbackState = "none";
+      if (!sessionDirty) return;
+      if (mediaSession.playbackState !== "none") mediaSession.playbackState = "none";
       clearPositionState();
       return;
     }
-    mediaSession.playbackState = paused ? "paused" : "playing";
+    sessionDirty = true;
+    const nextState = paused ? "paused" : "playing";
+    if (mediaSession.playbackState !== nextState) mediaSession.playbackState = nextState;
     if (typeof mediaSession.setPositionState !== "function") return;
     if (!Number.isFinite(duration) || duration <= 0) {
       clearPositionState();
@@ -201,6 +250,7 @@ export function createMediaSessionController({
         playbackRate: rate,
         position,
       });
+      hasPositionState = true;
     } catch {
       // 無効な値による例外で再生を止めない
     }
@@ -209,10 +259,13 @@ export function createMediaSessionController({
   // 画像表示・空画面へ切り替わったときに OS 側の表示とハンドラをすべて手放す
   function clear() {
     lastMetadata = null;
-    if (!mediaSession) return;
-    mediaSession.metadata = null;
-    mediaSession.playbackState = "none";
-    clearPositionState();
+    if (!mediaSession || (!sessionDirty && !actionsRegistered)) return;
+    if (sessionDirty) {
+      mediaSession.metadata = null;
+      if (mediaSession.playbackState !== "none") mediaSession.playbackState = "none";
+      clearPositionState();
+      sessionDirty = false;
+    }
     updateActions({ active: false });
   }
 

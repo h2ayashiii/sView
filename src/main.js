@@ -562,6 +562,7 @@ async function show() {
   // 曲の終わりから次の曲へ進んだときは、設定にかかわらず続けて再生する
   const continuing = continuePlayback;
   continuePlayback = false;
+  const wasAudio = showingAudio;
   // 書庫の中の動画・音楽は一覧に出てこないので、常にファイルとして開ける
   showingVideo = !archivePath && isVideoPath(images[index]);
   showingAudio = !archivePath && isAudioPath(images[index]);
@@ -581,7 +582,10 @@ async function show() {
   if (showingMedia) {
     img.removeAttribute("src");
     releaseBookPages();
-    mediaSession.updateMetadata({ title: baseName(images[index]) });
+    // 音楽どうしの移動ではタグとアートワークが揃ってから 1 回で更新する（空表示のちらつきを防ぐ）
+    if (!showingAudio || !wasAudio) {
+      mediaSession.updateMetadata({ title: baseName(images[index]) });
+    }
     syncMediaSessionPlayback();
     const autoplay = continuing || (showingAudio ? settings.audioAutoplay : settings.videoAutoplay);
     loadVideo(images[index], autoplay, token);
@@ -956,7 +960,7 @@ function syncMediaSessionPlayback() {
 }
 
 function stepMediaFromSession(delta) {
-  if (!showingMedia) return;
+  if (!showingMedia || !confirmEl.hidden) return;
   const next = index + delta;
   if (next < 0 || next >= images.length) return;
   // 再生中に OS のメディアキーで前後のファイルへ移ったら、そのまま再生を続ける
@@ -967,12 +971,14 @@ function stepMediaFromSession(delta) {
 
 for (const type of [
   "play",
+  "playing",
   "pause",
   "ended",
   "loadedmetadata",
   "durationchange",
   "seeked",
   "ratechange",
+  "emptied",
 ]) {
   video.addEventListener(type, syncMediaSessionPlayback);
 }
@@ -1058,7 +1064,7 @@ async function loadAudioInfo(path, token) {
   const url = bytes?.length
     ? URL.createObjectURL(new Blob([bytes], artworkType ? { type: artworkType } : undefined))
     : DEFAULT_ARTWORK;
-  setArtwork(url);
+  // 前の blob URL を解放（setArtwork）する前に新しいメタデータへ差し替える
   mediaSession.updateMetadata({
     title,
     artist: info?.artist || "",
@@ -1066,6 +1072,7 @@ async function loadAudioInfo(path, token) {
     artworkSrc: bytes?.length ? url : "",
     artworkType,
   });
+  setArtwork(url);
   onArtworkReady(() => {
     if (token === showToken) fitWindowToImage();
   });
