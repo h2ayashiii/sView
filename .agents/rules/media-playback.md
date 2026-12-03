@@ -100,6 +100,7 @@ globs: "src/main.js, src/mkv-player.js, src/viewer/*.js, src/index.html, src/sty
   reads via `getComputedStyle`. `layoutArtwork()` sizes `#artwork` to the drawn picture (instead
   of `object-fit` on a full box) so its `border-radius` (`--window-radius`, same as `#app`)
   rounds the picture itself.
+- OS media keys & Now Playing (`src/viewer/media-session.js`, `navigator.mediaSession`): active while `showingMedia` is true (both audio and video) and cleared on images/book/`clearView()`. Metadata starts with `baseName(path)` and for audio is updated with tags + blob artwork (MIME sniffed by `detectImageMime`; `clearArtwork()` strips broken artwork on `#artwork` `error`). Action handlers (`play`, `pause`, `stop`, `previoustrack`, `nexttrack`, `seekbackward`, `seekforward`, `seekto`) are synced in `updateChrome()` so `previoustrack`/`nexttrack` are `null` at the ends; stepping via OS controls sets `continuePlayback = !video.paused && !video.ended`. Playback/position state updates on `play` / `pause` / `ended` / `loadedmetadata` / `durationchange` / `seeked` / `ratechange` (not `timeupdate`).
 - Book mode (`bookMode`, `B` / context menu; `docs/specs/book.md`) shows images two at a time in
   `#book` (`#book-left` / `#book-right`) instead of `#image`. `showingBook` = `bookMode && !showingMedia`;
   the spread is `images[index]` + `images[index + 1]` (`shownEntries()`), and `settings.bookBinding`

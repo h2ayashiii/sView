@@ -5,6 +5,7 @@ import { createArchiveCache } from "./viewer/archive-cache.js";
 import { audioTrackLabel, audioTrackList, selectedAudioTrack } from "./viewer/audio-tracks.js";
 import { createContextMenu } from "./viewer/context-menu.js";
 import { createDeleteConfirm } from "./viewer/delete-confirm.js";
+import { createMediaSessionController, detectImageMime } from "./viewer/media-session.js";
 import {
   ARCHIVE_EXT_FILTER,
   AUDIO_EXT_FILTER,
@@ -381,6 +382,7 @@ function updateChrome() {
   ibNext.disabled = index + shown.length >= images.length;
   vbPrev.disabled = index === 0;
   vbNext.disabled = index === images.length - 1;
+  syncMediaSessionActions();
   syncImageSeek();
   appWindow.setTitle(`${baseName(images[index])} - sView`).catch(() => {});
 }
@@ -579,6 +581,8 @@ async function show() {
   if (showingMedia) {
     img.removeAttribute("src");
     releaseBookPages();
+    mediaSession.updateMetadata({ title: baseName(images[index]) });
+    syncMediaSessionPlayback();
     const autoplay = continuing || (showingAudio ? settings.audioAutoplay : settings.videoAutoplay);
     loadVideo(images[index], autoplay, token);
     if (showingAudio) {
@@ -593,6 +597,7 @@ async function show() {
     preloadNeighbors();
     return;
   }
+  mediaSession.clear();
   setArtwork(null);
   if (showingBook) {
     await showBook(token);
@@ -906,6 +911,72 @@ for (const type of [
   video.addEventListener(type, syncVideoBar);
 }
 
+// ---- OS メディアキー・再生コントロール連携（Media Session API） ----
+const mediaSession = createMediaSessionController({
+  seekStep: SEEK_STEP_S,
+  onPlay: () => {
+    if (showingMedia) playVideo();
+  },
+  onPause: () => {
+    if (showingMedia) video.pause();
+  },
+  onStop: () => {
+    if (!showingMedia) return;
+    video.pause();
+    if (Number.isFinite(video.duration)) video.currentTime = 0;
+  },
+  onPrev: () => stepMediaFromSession(-1),
+  onNext: () => stepMediaFromSession(1),
+  onSeekBy: (seconds) => {
+    if (!showingMedia || !Number.isFinite(video.duration)) return;
+    video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + seconds));
+  },
+  onSeekTo: (time) => {
+    if (!showingMedia || !Number.isFinite(video.duration)) return;
+    video.currentTime = Math.min(video.duration, Math.max(0, time));
+  },
+});
+
+function syncMediaSessionActions() {
+  mediaSession.updateActions({
+    active: showingMedia,
+    canPrev: index > 0,
+    canNext: index >= 0 && index < images.length - 1,
+  });
+}
+
+function syncMediaSessionPlayback() {
+  mediaSession.updatePlaybackState({
+    active: showingMedia,
+    paused: video.paused || video.ended,
+    duration: video.duration,
+    currentTime: video.currentTime,
+    playbackRate: video.playbackRate,
+  });
+}
+
+function stepMediaFromSession(delta) {
+  if (!showingMedia) return;
+  const next = index + delta;
+  if (next < 0 || next >= images.length) return;
+  // 再生中に OS のメディアキーで前後のファイルへ移ったら、そのまま再生を続ける
+  continuePlayback = !video.paused && !video.ended;
+  index = next;
+  show();
+}
+
+for (const type of [
+  "play",
+  "pause",
+  "ended",
+  "loadedmetadata",
+  "durationchange",
+  "seeked",
+  "ratechange",
+]) {
+  video.addEventListener(type, syncMediaSessionPlayback);
+}
+
 video.addEventListener("error", () => {
   if (!showingMedia || !video.getAttribute("src")) return;
   const name = baseName(images[index] ?? "");
@@ -963,7 +1034,10 @@ new ResizeObserver(layoutArtwork).observe(audioArt);
 
 // 埋め込みのアートワークが壊れていて表示できないときは既定の絵に替える
 artwork.addEventListener("error", () => {
-  if (showingAudio && artwork.getAttribute("src") !== DEFAULT_ARTWORK) setArtwork(DEFAULT_ARTWORK);
+  if (showingAudio && artwork.getAttribute("src") !== DEFAULT_ARTWORK) {
+    setArtwork(DEFAULT_ARTWORK);
+    mediaSession.clearArtwork();
+  }
 });
 
 async function loadAudioInfo(path, token) {
@@ -977,9 +1051,21 @@ async function loadAudioInfo(path, token) {
       .catch(() => null),
   ]);
   if (token !== showToken) return; // 既に別のファイルへ移動している
-  audioTitle.textContent = info?.title || baseName(path);
+  const title = info?.title || baseName(path);
+  audioTitle.textContent = title;
   audioSub.textContent = [info?.artist, info?.album].filter(Boolean).join(" — ");
-  setArtwork(bytes?.length ? URL.createObjectURL(new Blob([bytes])) : DEFAULT_ARTWORK);
+  const artworkType = bytes?.length ? detectImageMime(bytes) : "";
+  const url = bytes?.length
+    ? URL.createObjectURL(new Blob([bytes], artworkType ? { type: artworkType } : undefined))
+    : DEFAULT_ARTWORK;
+  setArtwork(url);
+  mediaSession.updateMetadata({
+    title,
+    artist: info?.artist || "",
+    album: info?.album || "",
+    artworkSrc: bytes?.length ? url : "",
+    artworkType,
+  });
   onArtworkReady(() => {
     if (token === showToken) fitWindowToImage();
   });
@@ -1354,6 +1440,7 @@ function clearView() {
   showingAudio = false;
   showingMedia = false;
   showingBook = false;
+  mediaSession.clear();
   app.classList.remove("video", "audio");
   video.hidden = true;
   audioBox.hidden = true;

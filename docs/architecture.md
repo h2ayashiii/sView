@@ -14,6 +14,7 @@ sView/
 │   ├── index.html           # 本体ウィンドウ（<script type="module" src="main.js">）
 │   ├── main.js              # 本体ウィンドウのエントリーポイント（表示制御、ナビゲーション、再生、ウィンドウ制御、入力処理）
 │   ├── viewer/              # 本体ウィンドウの責務別 ES モジュール
+│   │   ├── media-session.js # OS のメディアキー・再生コントロール連携（Media Session API）
 │   │   ├── media-types.js   # 対応拡張子・MIME・パス/時間/色のユーティリティ
 │   │   ├── archive-cache.js # 書庫内画像の遅延ロード・LRU blob キャッシュ
 │   │   ├── audio-tracks.js  # 音声トラックの一覧・選択・ラベル生成
