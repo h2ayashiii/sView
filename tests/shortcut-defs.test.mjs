@@ -98,23 +98,26 @@ describe("shortcut-defs", () => {
     });
   });
 
-  it("再生速度 (< / >) とコマ送り (, / .) は動画表示中のみ有効で、設定ショートカットと衝突しない", () => {
+  it("再生速度 (< / >) は動画・音楽で有効、コマ送り (, / .) は動画のみ有効で設定ショートカットと衝突しない", () => {
     const videoCtx = { isMac: false, showingMedia: true, showingVideo: true, showingBook: false };
     const audioCtx = { isMac: false, showingMedia: true, showingVideo: false, showingBook: false };
     const imageCtx = { isMac: false, showingMedia: false, showingVideo: false, showingBook: false };
 
-    assert.deepEqual(resolveShortcutAction({ key: "<" }, videoCtx), {
-      action: "rateDown",
-      preventDefault: true,
-    });
-    assert.deepEqual(resolveShortcutAction({ key: ">" }, videoCtx), {
-      action: "rateUp",
-      preventDefault: true,
-    });
-    assert.deepEqual(resolveShortcutAction({ key: ">", repeat: true }, videoCtx), {
-      action: "noop",
-      preventDefault: true,
-    });
+    for (const ctx of [videoCtx, audioCtx]) {
+      assert.deepEqual(resolveShortcutAction({ key: "<" }, ctx), {
+        action: "rateDown",
+        preventDefault: true,
+      });
+      assert.deepEqual(resolveShortcutAction({ key: ">" }, ctx), {
+        action: "rateUp",
+        preventDefault: true,
+      });
+      assert.deepEqual(resolveShortcutAction({ key: ">", repeat: true }, ctx), {
+        action: "noop",
+        preventDefault: true,
+      });
+    }
+
     assert.deepEqual(resolveShortcutAction({ key: "," }, videoCtx), {
       action: "frameBack",
       preventDefault: true,
@@ -123,17 +126,21 @@ describe("shortcut-defs", () => {
       action: "frameForward",
       preventDefault: true,
     });
-    // 修飾キー付きの Ctrl+, は動画表示中でも設定を開く
-    assert.deepEqual(resolveShortcutAction({ key: ",", ctrlKey: true }, videoCtx), {
-      action: "openSettings",
-      preventDefault: true,
-    });
+    // 修飾キー付きの Ctrl+, は動画・音楽表示中でも設定を開く
+    for (const ctx of [videoCtx, audioCtx]) {
+      assert.deepEqual(resolveShortcutAction({ key: ",", ctrlKey: true }, ctx), {
+        action: "openSettings",
+        preventDefault: true,
+      });
+    }
 
-    // 音楽・画像では反応しない
-    for (const ctx of [audioCtx, imageCtx]) {
-      for (const key of ["<", ">", ",", "."]) {
-        assert.equal(resolveShortcutAction({ key }, ctx), null);
-      }
+    // コマ送りは音楽では反応しない
+    for (const key of [",", "."]) {
+      assert.equal(resolveShortcutAction({ key }, audioCtx), null);
+    }
+    // 画像ではどちらも反応しない
+    for (const key of ["<", ">", ",", "."]) {
+      assert.equal(resolveShortcutAction({ key }, imageCtx), null);
     }
   });
 });

@@ -30,7 +30,7 @@ export const SHORTCUT_SECTIONS = [
       { label: "5 秒戻る / 進む", keys: "← / →、J / L" },
       { label: "音量を上げる / 下げる", keys: "↑ / ↓" },
       { label: "消音の切り替え", keys: "M" },
-      { label: "再生速度を遅く / 速く（動画）", keys: "< / >" },
+      { label: "再生速度を遅く / 速く", keys: "< / >" },
       { label: "コマ戻し / コマ送り（一時停止中の動画）", keys: ", / ." },
     ],
   },
@@ -65,11 +65,9 @@ export const SHORTCUT_SECTIONS = [
   },
 ];
 
-// 動画を表示している間だけのキー割り当て（音楽では使わない）
+// 動画を表示している間だけのキー割り当て（コマ送りは音楽では使わない）
 /** @type {Record<string, { action: string, ignoreRepeat?: boolean }>} */
 const VIDEO_KEY_MAP = {
-  "<": { action: "rateDown", ignoreRepeat: true },
-  ">": { action: "rateUp", ignoreRepeat: true },
   ",": { action: "frameBack" },
   ".": { action: "frameForward" },
 };
@@ -84,6 +82,8 @@ const MEDIA_KEY_MAP = {
   K: { action: "togglePlay", ignoreRepeat: true },
   m: { action: "toggleMute", ignoreRepeat: true },
   M: { action: "toggleMute", ignoreRepeat: true },
+  "<": { action: "rateDown", ignoreRepeat: true },
+  ">": { action: "rateUp", ignoreRepeat: true },
   j: { action: "seekBack" },
   J: { action: "seekBack" },
   ArrowLeft: { action: "seekBack" },

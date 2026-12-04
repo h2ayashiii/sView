@@ -1,4 +1,4 @@
-// 動画の再生速度変更とコマ送り・コマ戻しの計算ロジック
+// 動画・音楽の再生速度変更と動画のコマ送り・コマ戻しの計算ロジック
 
 export const PLAYBACK_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 export const DEFAULT_PLAYBACK_RATE = 1;
