@@ -880,7 +880,7 @@ function seekBy(seconds) {
 }
 
 function setPlaybackRate(rate) {
-  if (!showingVideo) return;
+  if (!showingMedia) return;
   video.defaultPlaybackRate = rate;
   video.playbackRate = rate;
   syncVideoBar();
@@ -888,7 +888,7 @@ function setPlaybackRate(rate) {
 }
 
 function changePlaybackRate(delta) {
-  if (!showingVideo) return;
+  if (!showingMedia) return;
   const next = stepPlaybackRate(video.playbackRate, delta);
   if (next === video.playbackRate) {
     showChrome();
@@ -943,7 +943,7 @@ function syncVideoBar() {
   const duration = video.duration;
   vbDuration.textContent = formatTime(duration);
   vbTime.textContent = formatTime(video.currentTime);
-  const showRate = showingVideo && !isDefaultPlaybackRate(video.playbackRate);
+  const showRate = showingMedia && !isDefaultPlaybackRate(video.playbackRate);
   if (vbRate.hidden !== !showRate) vbRate.hidden = !showRate;
   if (showRate) {
     const rateText = formatPlaybackRate(video.playbackRate);
@@ -2452,15 +2452,7 @@ function buildContextMenu() {
       disabled: !canDelete(),
       action: deleteCurrent,
     },
-    // 再生速度・音声・字幕の切り替えは動画のときだけ出す（音声・字幕は選べるものが無ければグレーアウト）
-    ...(showingVideo
-      ? [
-          { separator: true },
-          playbackRateMenuItem(video.playbackRate, setPlaybackRate),
-          audioMenuItem(),
-          subtitleMenuItem(),
-        ]
-      : []),
+    ...mediaMenuItems(),
     // 本モードの項目は画像の一覧のときだけ出す（動画・音楽では出さない）
     ...(canUseBookMode()
       ? [
@@ -2495,6 +2487,14 @@ function buildContextMenu() {
     { label: "設定…", accel: SETTINGS_ACCEL, action: openSettings },
     { label: "終了", accel: "Esc", action: () => appWindow.close().catch(() => {}) },
   ];
+}
+
+// 再生速度は動画・音楽の両方で出し、音声・字幕の切り替えは動画のときだけ足す
+function mediaMenuItems() {
+  if (!showingMedia) return [];
+  const rate = playbackRateMenuItem(video.playbackRate, setPlaybackRate);
+  if (!showingVideo) return [{ separator: true }, rate];
+  return [{ separator: true }, rate, audioMenuItem(), subtitleMenuItem()];
 }
 
 // 右クリックメニューの「音声」。音声が 2 つ以上あるときだけ選べる
