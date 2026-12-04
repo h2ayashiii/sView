@@ -20,6 +20,14 @@ import {
   toBytes,
   VIDEO_EXT_FILTER,
 } from "./viewer/media-types.js";
+import {
+  DEFAULT_PLAYBACK_RATE,
+  formatPlaybackRate,
+  isDefaultPlaybackRate,
+  nextFrameTime,
+  playbackRateMenuItem,
+  stepPlaybackRate,
+} from "./viewer/playback.js";
 import { createSeekPreview, previewEntries } from "./viewer/seek-preview.js";
 import { createSubtitleController } from "./viewer/subtitles.js";
 import {
@@ -56,6 +64,7 @@ const vbSeek = /** @type {HTMLInputElement} */ (document.getElementById("vb-seek
 const vbVolume = /** @type {HTMLInputElement} */ (document.getElementById("vb-volume"));
 const vbTime = document.getElementById("vb-time");
 const vbDuration = document.getElementById("vb-duration");
+const vbRate = /** @type {HTMLButtonElement} */ (document.getElementById("vb-rate"));
 const vbTip = document.getElementById("vb-tip");
 const ibPrev = /** @type {HTMLButtonElement} */ (document.getElementById("ib-prev"));
 const ibNext = /** @type {HTMLButtonElement} */ (document.getElementById("ib-next"));
@@ -700,8 +709,18 @@ const volumeSaveKeys = new Set();
 // シークバーをつかんでいる間は、再生位置でつまみを動かさない
 let seekDragging = false;
 
+function resetPlaybackRate() {
+  if (video.defaultPlaybackRate !== DEFAULT_PLAYBACK_RATE) {
+    video.defaultPlaybackRate = DEFAULT_PLAYBACK_RATE;
+  }
+  if (video.playbackRate !== DEFAULT_PLAYBACK_RATE) {
+    video.playbackRate = DEFAULT_PLAYBACK_RATE;
+  }
+}
+
 async function loadVideo(path, autoplay, token) {
   video.loop = mediaLoop();
+  resetPlaybackRate();
   setVolume(mediaVolume());
   video.muted = mediaMuted();
   if (usesMkvPlayer(path)) {
@@ -742,12 +761,13 @@ function usesMkvPlayer(path) {
 
 /**
  * @param {string} path
- * @param {{ autoplay?: boolean, audio?: number, startTime?: number }} [options]
+ * @param {{ autoplay?: boolean, audio?: number, startTime?: number, playbackRate?: number }} [options]
  */
-function startMkvPlayer(path, { autoplay = false, audio, startTime } = {}) {
+function startMkvPlayer(path, { autoplay = false, audio, startTime, playbackRate } = {}) {
   const player = new MkvPlayer(video, path, {
     audio,
     startTime,
+    playbackRate,
     play: autoplay ? playVideo : null,
     onError: (e) => {
       if (mkvPlayer !== player) return;
@@ -768,8 +788,9 @@ function switchMkvAudio(n) {
   if (!track || track.enabled || track.disabled) return;
   const startTime = video.currentTime;
   const autoplay = !video.paused && !video.ended;
+  const playbackRate = video.playbackRate;
   old.destroy();
-  startMkvPlayer(old.path, { autoplay, audio: n, startTime });
+  startMkvPlayer(old.path, { autoplay, audio: n, startTime, playbackRate });
 }
 
 // 設定「動画が終わったら」「曲が終わったら」（"next" / "repeat" / "stop"）
@@ -790,6 +811,7 @@ function unloadVideo() {
     mkvPlayer.destroy();
     mkvPlayer = null;
   }
+  resetPlaybackRate();
   if (!video.getAttribute("src")) return;
   video.pause();
   video.removeAttribute("src");
@@ -857,6 +879,34 @@ function seekBy(seconds) {
   showChrome();
 }
 
+function setPlaybackRate(rate) {
+  if (!showingVideo) return;
+  video.defaultPlaybackRate = rate;
+  video.playbackRate = rate;
+  syncVideoBar();
+  showChrome();
+}
+
+function changePlaybackRate(delta) {
+  if (!showingVideo) return;
+  const next = stepPlaybackRate(video.playbackRate, delta);
+  if (next === video.playbackRate) {
+    showChrome();
+    return;
+  }
+  setPlaybackRate(next);
+}
+
+// 一時停止中の動画だけ 1 コマ戻し / 送りする（絵の確認を邪魔しないようクロームは出さない）。
+// キー押しっぱなし時は前のシーク（デコード）が終わるのを待って渋滞を防ぐ
+function stepFrame(delta, repeat = false) {
+  if (!showingVideo || (!video.paused && !video.ended)) return;
+  if (repeat && video.seeking) return;
+  const next = nextFrameTime(video.currentTime, video.duration, delta);
+  if (next === null) return;
+  video.currentTime = next;
+}
+
 function changeVolumeBy(delta) {
   if (!showingMedia) return;
   const volume = Math.min(1, Math.max(0, Math.round((getVolume() + delta) * 100) / 100));
@@ -893,6 +943,12 @@ function syncVideoBar() {
   const duration = video.duration;
   vbDuration.textContent = formatTime(duration);
   vbTime.textContent = formatTime(video.currentTime);
+  const showRate = showingVideo && !isDefaultPlaybackRate(video.playbackRate);
+  if (vbRate.hidden !== !showRate) vbRate.hidden = !showRate;
+  if (showRate) {
+    const rateText = formatPlaybackRate(video.playbackRate);
+    if (vbRate.textContent !== rateText) vbRate.textContent = rateText;
+  }
   const ratio = duration > 0 && Number.isFinite(duration) ? video.currentTime / duration : 0;
   if (!seekDragging) vbSeek.value = String(Math.round(ratio * 1000));
   syncRangeFill(vbSeek);
@@ -910,6 +966,7 @@ for (const type of [
   "timeupdate",
   "durationchange",
   "volumechange",
+  "ratechange",
   "emptied",
 ]) {
   video.addEventListener(type, syncVideoBar);
@@ -1122,6 +1179,10 @@ vbBack.addEventListener("click", () => {
 vbFwd.addEventListener("click", () => {
   seekBy(SEEK_STEP_S);
   vbFwd.blur();
+});
+vbRate.addEventListener("click", () => {
+  setPlaybackRate(DEFAULT_PLAYBACK_RATE);
+  vbRate.blur();
 });
 
 vbSeek.addEventListener("pointerdown", () => (seekDragging = true));
@@ -1816,6 +1877,7 @@ window.addEventListener("keydown", (e) => {
   const resolved = resolveShortcutAction(e, {
     isMac: IS_MAC,
     showingMedia,
+    showingVideo,
     showingBook,
   });
   if (!resolved) return;
@@ -1843,6 +1905,18 @@ window.addEventListener("keydown", (e) => {
       break;
     case "seekForward":
       seekBy(SEEK_STEP_S);
+      break;
+    case "rateDown":
+      changePlaybackRate(-1);
+      break;
+    case "rateUp":
+      changePlaybackRate(1);
+      break;
+    case "frameBack":
+      stepFrame(-1, e.repeat);
+      break;
+    case "frameForward":
+      stepFrame(1, e.repeat);
       break;
     case "volumeUp":
       changeVolumeBy(VOLUME_STEP);
@@ -2378,8 +2452,15 @@ function buildContextMenu() {
       disabled: !canDelete(),
       action: deleteCurrent,
     },
-    // 字幕・音声の切り替えは動画のときだけ出す（選べるものが無ければグレーアウト）
-    ...(showingVideo ? [{ separator: true }, audioMenuItem(), subtitleMenuItem()] : []),
+    // 再生速度・音声・字幕の切り替えは動画のときだけ出す（音声・字幕は選べるものが無ければグレーアウト）
+    ...(showingVideo
+      ? [
+          { separator: true },
+          playbackRateMenuItem(video.playbackRate, setPlaybackRate),
+          audioMenuItem(),
+          subtitleMenuItem(),
+        ]
+      : []),
     // 本モードの項目は画像の一覧のときだけ出す（動画・音楽では出さない）
     ...(canUseBookMode()
       ? [

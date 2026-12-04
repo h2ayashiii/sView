@@ -73,9 +73,10 @@ globs: "src/main.js, src/mkv-player.js, src/viewer/*.js, src/index.html, src/sty
   is null while `disabled`); each cue gets `line = SUBTITLE_LINE` (-2) so it sits one line above the video's
   bottom edge instead of on it. Subtitles start **off** on every video (the track's default flag is ignored).
   Subtitles load per `show()` (`loadSubtitles`, dropped on a stale `showToken`) and are
-  cleared in `unloadVideo`. The context menu shows 「音声」/「字幕」 (in that order) only for videos, as items with a `submenu`
+  cleared in `unloadVideo`. The context menu shows 「再生速度」/「音声」/「字幕」 (in that order) only for videos, as items with a `submenu`
   (`.ctx-submenu`, opened on hover by `openSubmenu`, placed inside `#ctxmenu` so the outside-click check still
-  works); they are disabled when there is nothing to pick (no subtitles, < 2 audio tracks).
+  works); 「音声」/「字幕」 are disabled when there is nothing to pick (no subtitles, < 2 audio tracks).
+  Video playback rate (`src/viewer/playback.js`, `PLAYBACK_RATES` 0.25x–2.0x, `<` / `>` keys and 「再生速度」 submenu) resets to `1.0x` on `loadVideo` / `unloadVideo` (preserved across `switchMkvAudio` via `MkvPlayer` `options.playbackRate`) and is shown in `#videobar` (`#vb-rate`, clickable to reset to `1.0x`) only when non-default (`!isDefaultPlaybackRate`). Paused videos also support `,` / `.` frame stepping (`FRAME_STEP_S = 1 / 30`, without calling `showChrome()` so the bar does not obscure the frame).
 - Audio (`AUDIO_EXTS` in `lib.rs` / `AUDIO_EXT_FILTER` in `main.js`, kept in sync by the same test;
   never listed from archives) plays through the **same `<video>` element**,
   which stays hidden while `#audio` shows the artwork and the title panel. `showingMedia`

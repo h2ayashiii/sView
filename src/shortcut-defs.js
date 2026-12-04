@@ -30,6 +30,8 @@ export const SHORTCUT_SECTIONS = [
       { label: "5 秒戻る / 進む", keys: "← / →、J / L" },
       { label: "音量を上げる / 下げる", keys: "↑ / ↓" },
       { label: "消音の切り替え", keys: "M" },
+      { label: "再生速度を遅く / 速く（動画）", keys: "< / >" },
+      { label: "コマ戻し / コマ送り（一時停止中の動画）", keys: ", / ." },
     ],
   },
   {
@@ -62,6 +64,15 @@ export const SHORTCUT_SECTIONS = [
     ],
   },
 ];
+
+// 動画を表示している間だけのキー割り当て（音楽では使わない）
+/** @type {Record<string, { action: string, ignoreRepeat?: boolean }>} */
+const VIDEO_KEY_MAP = {
+  "<": { action: "rateDown", ignoreRepeat: true },
+  ">": { action: "rateUp", ignoreRepeat: true },
+  ",": { action: "frameBack" },
+  ".": { action: "frameForward" },
+};
 
 // 動画・音楽を表示している間だけのキー割り当て。
 // 画像の前後移動キー（PageUp / PageDown / Backspace / Home / End）は誤操作防止のため
@@ -127,10 +138,10 @@ const VIEWER_KEY_MAP = {
  * 該当しない場合は null を返す。
  *
  * @param {{ key: string, metaKey?: boolean, ctrlKey?: boolean, altKey?: boolean, repeat?: boolean }} e
- * @param {{ isMac: boolean, showingMedia: boolean, showingBook: boolean }} ctx
+ * @param {{ isMac: boolean, showingMedia: boolean, showingVideo?: boolean, showingBook: boolean }} ctx
  * @returns {{ action: string, preventDefault: boolean } | null}
  */
-export function resolveShortcutAction(e, { isMac, showingMedia, showingBook }) {
+export function resolveShortcutAction(e, { isMac, showingMedia, showingVideo, showingBook }) {
   // 設定を開くショートカット（macOS: Command + , / その他: Ctrl + ,）
   if (e.key === "," && (isMac ? e.metaKey : e.ctrlKey) && !e.altKey) {
     return { action: "openSettings", preventDefault: true };
@@ -141,6 +152,16 @@ export function resolveShortcutAction(e, { isMac, showingMedia, showingBook }) {
     return { action: "deleteCurrent", preventDefault: true };
   }
   if (e.metaKey || e.ctrlKey || e.altKey) return null;
+
+  if (showingVideo) {
+    const entry = Object.prototype.hasOwnProperty.call(VIDEO_KEY_MAP, e.key)
+      ? VIDEO_KEY_MAP[e.key]
+      : null;
+    if (entry) {
+      if (entry.ignoreRepeat && e.repeat) return { action: "noop", preventDefault: true };
+      return { action: entry.action, preventDefault: true };
+    }
+  }
 
   if (showingMedia) {
     const entry = Object.prototype.hasOwnProperty.call(MEDIA_KEY_MAP, e.key)
