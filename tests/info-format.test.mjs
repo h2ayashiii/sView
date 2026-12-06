@@ -62,10 +62,7 @@ describe("info-format", () => {
         false
       );
       // 待ち時間を過ぎたら閉じる
-      assert.equal(
-        shouldCloseInfoOnKey({ key }, openedAt, openedAt + INFO_TOGGLE_GUARD_MS),
-        true
-      );
+      assert.equal(shouldCloseInfoOnKey({ key }, openedAt, openedAt + INFO_TOGGLE_GUARD_MS), true);
       // キーリピート・IME 変換中・修飾キー付きは無視する
       assert.equal(shouldCloseInfoOnKey({ key, repeat: true }, openedAt, openedAt + 1000), false);
       assert.equal(
