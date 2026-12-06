@@ -11,6 +11,18 @@ export function formatInfoTime(ms, locale = "ja-JP") {
   return date.toLocaleString(locale);
 }
 
+// 1 行レイアウトではなく長文ブロックとして表示する文字数の目安
+export const INFO_LONG_VALUE_LEN = 120;
+
+/**
+ * 値が長文・複数行として扱うべきか判定する
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isLongInfoValue(text) {
+  return text.includes("\n") || text.length >= INFO_LONG_VALUE_LEN;
+}
+
 /**
  * 情報全体をコピー用のテキストにする（見出しは【】で囲み、行は「名前: 値」）
  * @param {import("./types.d.ts").MediaInfo} info
@@ -23,7 +35,11 @@ export function infoToText(info, locale = "ja-JP") {
     lines.push("", `【${section.title}】`);
     for (const row of section.rows) {
       const value = row.time != null ? formatInfoTime(row.time, locale) : row.value;
-      lines.push(`${row.label}: ${value}`);
+      if (value.includes("\n")) {
+        lines.push(`${row.label}:`, value);
+      } else {
+        lines.push(`${row.label}: ${value}`);
+      }
     }
   }
   return `${lines.join("\n")}\n`;

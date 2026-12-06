@@ -1,4 +1,9 @@
-import { formatInfoTime, infoToText, shouldCloseInfoOnKey } from "./info-format.js";
+import {
+  formatInfoTime,
+  infoToText,
+  isLongInfoValue,
+  shouldCloseInfoOnKey,
+} from "./info-format.js";
 import { normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
 import { applyTheme } from "./theme.js";
 
@@ -68,6 +73,38 @@ function message(text, className = "info-message") {
   body.appendChild(el);
 }
 
+/** @param {string} text */
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // クリップボード API が使えないときは、隠したテキスト欄を選んでコピーする
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  }
+}
+
+/**
+ * ボタン押下時のコピーと一時フィードバック（「コピーしました」）をまとめて扱う
+ * @param {HTMLButtonElement} button
+ * @param {string} text
+ */
+async function copyWithFeedback(button, text) {
+  const ok = await copyText(text);
+  button.textContent = ok ? "コピーしました" : "コピーできません";
+  setTimeout(() => {
+    button.textContent = "コピー";
+  }, 1500);
+}
+
 /** @param {import("./types.d.ts").MediaInfo} info */
 function render(info) {
   shown = info;
@@ -84,6 +121,8 @@ function render(info) {
     warn.textContent = `一部の情報を読めませんでした: ${info.warning}`;
     body.appendChild(warn);
   }
+  /** @type {Array<{ value: HTMLElement, toggle: HTMLButtonElement }>} */
+  const longItems = [];
   for (const section of info.sections) {
     if (!section.rows.length) continue;
     const title = document.createElement("div");
@@ -91,17 +130,64 @@ function render(info) {
     title.textContent = section.title;
     body.appendChild(title);
     for (const row of section.rows) {
+      const text = row.time != null ? formatInfoTime(row.time) : row.value;
       const line = document.createElement("div");
-      line.className = "info-row";
       const label = document.createElement("span");
       label.className = "info-label";
       label.textContent = row.label;
-      const value = document.createElement("span");
-      value.className = "info-value";
-      value.textContent = row.time != null ? formatInfoTime(row.time) : row.value;
-      line.append(label, value);
+
+      if (isLongInfoValue(text)) {
+        line.className = "info-row long";
+        const rowHead = document.createElement("div");
+        rowHead.className = "info-long-head";
+        const actions = document.createElement("div");
+        actions.className = "info-long-actions";
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "info-mini-btn";
+        toggleBtn.textContent = "すべて表示";
+        toggleBtn.hidden = true;
+
+        const itemCopy = document.createElement("button");
+        itemCopy.type = "button";
+        itemCopy.className = "info-mini-btn";
+        itemCopy.textContent = "コピー";
+        itemCopy.addEventListener("click", () => {
+          copyWithFeedback(itemCopy, text);
+        });
+
+        const value = document.createElement("div");
+        value.className = "info-long-value";
+        value.textContent = text;
+        toggleBtn.addEventListener("click", () => {
+          const expanded = value.classList.toggle("expanded");
+          toggleBtn.textContent = expanded ? "折りたたむ" : "すべて表示";
+        });
+
+        actions.append(toggleBtn, itemCopy);
+        rowHead.append(label, actions);
+        line.append(rowHead, value);
+        longItems.push({ value, toggle: toggleBtn });
+      } else {
+        line.className = "info-row";
+        const value = document.createElement("span");
+        value.className = "info-value";
+        value.textContent = text;
+        line.append(label, value);
+      }
       body.appendChild(line);
     }
+  }
+  // 描画後にボックスから溢れる項目だけ「すべて表示」を出す
+  if (longItems.length) {
+    requestAnimationFrame(() => {
+      for (const item of longItems) {
+        if (item.value.scrollHeight > item.value.clientHeight + 2) {
+          item.toggle.hidden = false;
+        }
+      }
+    });
   }
 }
 
@@ -149,28 +235,9 @@ invoke("get_info_target")
   .catch(() => message("ファイルを表示していません"));
 
 // すべての情報をテキストでコピーする
-copyButton.addEventListener("click", async () => {
+copyButton.addEventListener("click", () => {
   if (!shown) return;
-  const text = infoToText(shown);
-  let ok = false;
-  try {
-    await navigator.clipboard.writeText(text);
-    ok = true;
-  } catch {
-    // クリップボード API が使えないときは、隠したテキスト欄を選んでコピーする
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    ok = document.execCommand("copy");
-    area.remove();
-  }
-  copyButton.textContent = ok ? "コピーしました" : "コピーできません";
-  setTimeout(() => {
-    copyButton.textContent = "コピー";
-  }, 1500);
+  copyWithFeedback(copyButton, infoToText(shown));
 });
 
 // 配色は設定ウィンドウと同じく設定の背景色から作り、変わったら追従する。

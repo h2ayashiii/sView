@@ -2797,6 +2797,149 @@ fn info_reads_image_size_and_exif() {
     assert_eq!(info_value(&info, "画像", "解像度"), Some("320 × 200"));
     assert_eq!(info_value(&info, "画像", "色"), Some("8 bit / RGBA"));
     assert!(info.sections.iter().all(|s| s.title != "撮影情報"));
+    assert!(info.sections.iter().all(|s| s.title != "メタ情報"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 12);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&[0, 0, 0, 0]); // CRC（読み取り側ではスキップする）
+    out
+}
+
+#[test]
+fn info_reads_png_and_jpeg_metadata() {
+    use std::io::Write;
+
+    let dir = test_dir("info-image-meta");
+
+    // 1. PNG: tEXt + zTXt + IDAT の後ろに置かれた iTXt（圧縮）+ Raw profile 除外 + XMP
+    let png = dir.join("meta.png");
+    let mut png_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&512u32.to_be_bytes());
+    ihdr.extend_from_slice(&768u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png_bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+
+    // tEXt: parameters（複数行）
+    png_bytes.extend_from_slice(&png_chunk(
+        b"tEXt",
+        b"parameters\0masterpiece, best quality\nSteps: 20, Sampler: Euler a",
+    ));
+    // zTXt: Software（zlib 圧縮）
+    let mut ztxt = b"Software\0\0".to_vec();
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(b"ComfyUI").unwrap();
+    ztxt.extend_from_slice(&enc.finish().unwrap());
+    png_bytes.extend_from_slice(&png_chunk(b"zTXt", &ztxt));
+    // Raw profile type exif はノイズなので省かれること
+    png_bytes.extend_from_slice(&png_chunk(
+        b"tEXt",
+        b"Raw profile type exif\0\nexif\n   10\n4578",
+    ));
+    // IDAT を挟んでも後ろのチャンクを読めること
+    png_bytes.extend_from_slice(&png_chunk(b"IDAT", &[0u8; 64]));
+    // iTXt（圧縮あり・UTF-8 日本語）
+    let mut itxt = b"prompt\0\x01\x00ja\0\0".to_vec();
+    let mut enc2 = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc2.write_all("青空と海辺の風景".as_bytes()).unwrap();
+    itxt.extend_from_slice(&enc2.finish().unwrap());
+    png_bytes.extend_from_slice(&png_chunk(b"iTXt", &itxt));
+    // iTXt: XML:com.adobe.xmp（主要項目だけ抜き出す）
+    let xmp_xml = r#"<x:xmpmeta><rdf:RDF><rdf:Description xmp:CreatorTool="sView Studio"><dc:subject><rdf:Bag><rdf:li>sky</rdf:li><rdf:li>sea &amp; sun</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    let mut xmp_itxt = b"XML:com.adobe.xmp\0\x00\x00\0\0".to_vec();
+    xmp_itxt.extend_from_slice(xmp_xml.as_bytes());
+    png_bytes.extend_from_slice(&png_chunk(b"iTXt", &xmp_itxt));
+    png_bytes.extend_from_slice(&png_chunk(b"IEND", &[]));
+
+    fs::write(&png, png_bytes).unwrap();
+    let info = info_of(&png, None);
+    assert_eq!(
+        info_value(&info, "メタ情報", "parameters"),
+        Some("masterpiece, best quality\nSteps: 20, Sampler: Euler a")
+    );
+    assert_eq!(info_value(&info, "メタ情報", "Software"), Some("ComfyUI"));
+    assert_eq!(
+        info_value(&info, "メタ情報", "prompt"),
+        Some("青空と海辺の風景")
+    );
+    assert_eq!(
+        info_value(&info, "メタ情報", "作成ツール"),
+        Some("sView Studio")
+    );
+    assert_eq!(
+        info_value(&info, "メタ情報", "キーワード"),
+        Some("sky, sea & sun")
+    );
+    assert_eq!(info_value(&info, "メタ情報", "Raw profile type exif"), None);
+
+    // 2. JPEG: Exif UserComment（UNICODE / UTF-16BE）+ COM セグメント + APP1 XMP
+    let jpg = dir.join("meta.jpg");
+    let comment_text = "日本語プロンプト\nSteps: 30";
+    let mut user_comment = b"UNICODE\0".to_vec();
+    for u in comment_text.encode_utf16() {
+        user_comment.extend_from_slice(&u.to_be_bytes());
+    }
+    // TIFF（ビッグエンディアン）: IFD0 -> ExifIFD -> UserComment (0x9286)
+    let mut tiff = vec![0u8; 64 + user_comment.len()];
+    tiff[..8].copy_from_slice(b"MM\0*\0\0\0\x08");
+    tiff[8..10].copy_from_slice(&1u16.to_be_bytes());
+    // ExifIFDPointer (0x8769), LONG(4), count=1, value=26
+    tiff[10..12].copy_from_slice(&0x8769u16.to_be_bytes());
+    tiff[12..14].copy_from_slice(&4u16.to_be_bytes());
+    tiff[14..18].copy_from_slice(&1u32.to_be_bytes());
+    tiff[18..22].copy_from_slice(&26u32.to_be_bytes());
+    // Exif IFD at 26: 1 entry (UserComment = 0x9286, UNDEFINED = 7, offset = 64)
+    tiff[26..28].copy_from_slice(&1u16.to_be_bytes());
+    tiff[28..30].copy_from_slice(&0x9286u16.to_be_bytes());
+    tiff[30..32].copy_from_slice(&7u16.to_be_bytes());
+    tiff[32..36].copy_from_slice(&(user_comment.len() as u32).to_be_bytes());
+    tiff[36..40].copy_from_slice(&64u32.to_be_bytes());
+    tiff[64..64 + user_comment.len()].copy_from_slice(&user_comment);
+
+    let mut jpeg = vec![0xFF, 0xD8];
+    // APP1 Exif
+    jpeg.extend_from_slice(&[0xFF, 0xE1]);
+    jpeg.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+    jpeg.extend_from_slice(b"Exif\0\0");
+    jpeg.extend_from_slice(&tiff);
+    // COM セグメント
+    let com = b"JPEG comment line";
+    jpeg.extend_from_slice(&[0xFF, 0xFE]);
+    jpeg.extend_from_slice(&((com.len() + 2) as u16).to_be_bytes());
+    jpeg.extend_from_slice(com);
+    // APP1 XMP
+    let xmp_payload = [
+        b"http://ns.adobe.com/xap/1.0/\0".as_slice(),
+        br#"<x:xmpmeta><rdf:RDF><rdf:Description xmp:Rating="5"><dc:title><rdf:Alt><rdf:li xml:lang="x-default">Sunset</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"#,
+    ]
+    .concat();
+    jpeg.extend_from_slice(&[0xFF, 0xE1]);
+    jpeg.extend_from_slice(&((xmp_payload.len() + 2) as u16).to_be_bytes());
+    jpeg.extend_from_slice(&xmp_payload);
+    // SOF0（解像度）+ EOI
+    jpeg.extend_from_slice(&[0xFF, 0xC0, 0, 11, 8]);
+    jpeg.extend_from_slice(&400u16.to_be_bytes());
+    jpeg.extend_from_slice(&600u16.to_be_bytes());
+    jpeg.extend_from_slice(&[1, 1, 0x11, 0, 0xFF, 0xD9]);
+
+    fs::write(&jpg, jpeg).unwrap();
+    let info = info_of(&jpg, None);
+    assert_eq!(
+        info_value(&info, "撮影情報", "コメント"),
+        Some(comment_text)
+    );
+    assert_eq!(
+        info_value(&info, "メタ情報", "コメント"),
+        Some("JPEG comment line")
+    );
+    assert_eq!(info_value(&info, "メタ情報", "タイトル"), Some("Sunset"));
+    assert_eq!(info_value(&info, "メタ情報", "評価"), Some("5"));
+
     let _ = fs::remove_dir_all(&dir);
 }
 

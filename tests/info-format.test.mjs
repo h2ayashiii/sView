@@ -3,8 +3,10 @@ import { describe, it } from "node:test";
 
 import {
   formatInfoTime,
+  INFO_LONG_VALUE_LEN,
   INFO_TOGGLE_GUARD_MS,
   infoToText,
+  isLongInfoValue,
   shouldCloseInfoOnKey,
 } from "../src/info-format.js";
 
@@ -15,7 +17,7 @@ describe("info-format", () => {
     assert.equal(formatInfoTime(Number.NaN), "");
   });
 
-  it("コピー用のテキストは見出しごとに「名前: 値」を並べ、空の欄は飛ばす", () => {
+  it("コピー用のテキストは見出しごとに「名前: 値」を並べ、複数行は改行して出力する", () => {
     const ms = Date.UTC(2024, 0, 1);
     const text = infoToText(
       {
@@ -31,6 +33,10 @@ describe("info-format", () => {
           },
           { title: "空", rows: [] },
           { title: "画像", rows: [{ label: "解像度", value: "640 × 480" }] },
+          {
+            title: "メタ情報",
+            rows: [{ label: "parameters", value: "masterpiece\nSteps: 20" }],
+          },
         ],
       },
       "en-US"
@@ -47,8 +53,19 @@ describe("info-format", () => {
         "【画像】",
         "解像度: 640 × 480",
         "",
+        "【メタ情報】",
+        "parameters:",
+        "masterpiece\nSteps: 20",
+        "",
       ].join("\n")
     );
+  });
+
+  it("改行を含む値や一定文字数以上の値を長文として判定する", () => {
+    assert.equal(isLongInfoValue("640 × 480"), false);
+    assert.equal(isLongInfoValue("a".repeat(INFO_LONG_VALUE_LEN - 1)), false);
+    assert.equal(isLongInfoValue("a".repeat(INFO_LONG_VALUE_LEN)), true);
+    assert.equal(isLongInfoValue("line1\nline2"), true);
   });
 
   it("情報ウィンドウを開いた直後の I やリピートでは閉じず、一定時間後の I と Esc で閉じる", () => {
