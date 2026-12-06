@@ -39,7 +39,7 @@ describe("shortcut-defs", () => {
       for (const key of ["i", "I"]) {
         assert.deepEqual(resolveShortcutAction({ key }, ctx), {
           action: "toggleInfo",
-          preventDefault: false,
+          preventDefault: true,
         });
       }
       assert.equal(resolveShortcutAction({ key: "i", repeat: true }, ctx), null);

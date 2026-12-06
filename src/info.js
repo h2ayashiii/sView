@@ -1,4 +1,4 @@
-import { formatInfoTime, infoToText } from "./info-format.js";
+import { formatInfoTime, infoToText, shouldCloseInfoOnKey } from "./info-format.js";
 import { normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
 import { applyTheme } from "./theme.js";
 
@@ -16,6 +16,13 @@ const infoWindow = tauri.window?.getCurrentWindow?.() ?? null;
 const body = document.getElementById("s-body");
 const copyButton = /** @type {HTMLButtonElement} */ (document.getElementById("info-copy"));
 
+// ビューアで I を押して開いた直後に、フォーカス移動に伴う同じキー入力で
+// すぐ閉じてしまうのを防ぐため、表示・フォーカスされた時刻を覚えておく
+let openedAt = performance.now();
+function markOpened() {
+  openedAt = performance.now();
+}
+
 // 閉じても破棄はされず（Rust 側で隠すだけ）、次に開くときは同じウィンドウを使う
 function closeWindow() {
   infoWindow?.close().catch(() => {});
@@ -23,9 +30,11 @@ function closeWindow() {
 
 document.getElementById("s-close").addEventListener("click", closeWindow);
 window.addEventListener("keydown", (e) => {
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
   // ビューアと同じ I でも閉じる（開け閉めを同じキーでできるように）
-  if (e.key === "Escape" || e.key === "i" || e.key === "I") closeWindow();
+  if (shouldCloseInfoOnKey(e, openedAt, performance.now())) {
+    e.preventDefault();
+    closeWindow();
+  }
 });
 window.addEventListener("contextmenu", (e) => e.preventDefault());
 
@@ -36,8 +45,14 @@ winEl.classList.toggle("mac", IS_MAC);
 function syncActive() {
   winEl.classList.toggle("inactive", !document.hasFocus());
 }
-window.addEventListener("focus", syncActive);
+window.addEventListener("focus", () => {
+  markOpened();
+  syncActive();
+});
 window.addEventListener("blur", syncActive);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) markOpened();
+});
 syncActive();
 
 /** @type {import("./types.d.ts").MediaInfo | null} */
@@ -119,7 +134,10 @@ async function load(target) {
 
 // 開き直したとき（同じファイルでも）は Rust 側が改めて送ってくるので、そのたびに読み直す
 infoWindow
-  ?.listen("info-target", (/** @type {{ payload: any }} */ event) => load(event.payload ?? null))
+  ?.listen("info-target", (/** @type {{ payload: any }} */ event) => {
+    markOpened();
+    load(event.payload ?? null);
+  })
   .catch(() => {});
 
 invoke("get_info_target")
