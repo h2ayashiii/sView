@@ -645,7 +645,7 @@ fn read_jpeg_metadata<R: BufRead + Seek>(r: &mut R) -> Vec<(String, String)> {
                 break;
             }
             let remaining = payload_len - prefix.len();
-            if &prefix == XMP_HEADER {
+            if prefix.as_slice() == XMP_HEADER {
                 let mut data = vec![0u8; remaining];
                 if r.read_exact(&mut data).is_err() {
                     break;
@@ -766,15 +766,18 @@ fn unescape_xml(s: &str) -> String {
                 "gt" => Some('>'),
                 "quot" => Some('"'),
                 "apos" => Some('\''),
-                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    u32::from_str_radix(&entity[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
+                _ => {
+                    if let Some(hex) = entity
+                        .strip_prefix("#x")
+                        .or_else(|| entity.strip_prefix("#X"))
+                    {
+                        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                    } else if let Some(dec) = entity.strip_prefix('#') {
+                        dec.parse::<u32>().ok().and_then(char::from_u32)
+                    } else {
+                        None
+                    }
                 }
-                _ if entity.starts_with('#') => {
-                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                }
-                _ => None,
             };
             if let Some(ch) = decoded {
                 out.push(ch);
