@@ -389,7 +389,7 @@ fn decode_utf16(bytes: &[u8], default_le: bool) -> String {
         let sample = &bytes[..bytes.len().min(64) & !1];
         let mut even_zeros = 0usize;
         let mut odd_zeros = 0usize;
-        for pair in sample.chunks_exact(2) {
+        for pair in sample.as_chunks::<2>().0 {
             if pair[0] == 0 && pair[1] != 0 {
                 even_zeros += 1;
             } else if pair[1] == 0 && pair[0] != 0 {
@@ -404,12 +404,14 @@ fn decode_utf16(bytes: &[u8], default_le: bool) -> String {
         (le, bytes)
     };
     let units: Vec<u16> = payload
-        .chunks_exact(2)
-        .map(|pair| {
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| {
             if little_endian {
-                u16::from_le_bytes([pair[0], pair[1]])
+                u16::from_le_bytes(pair)
             } else {
-                u16::from_be_bytes([pair[0], pair[1]])
+                u16::from_be_bytes(pair)
             }
         })
         .take_while(|&u| u != 0)
