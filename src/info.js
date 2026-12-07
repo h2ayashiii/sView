@@ -1,4 +1,9 @@
-import { formatInfoTime, infoToText } from "./info-format.js";
+import {
+  formatInfoTime,
+  infoToText,
+  isLongInfoValue,
+  shouldCloseInfoOnKey,
+} from "./info-format.js";
 import { normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
 import { applyTheme } from "./theme.js";
 
@@ -16,6 +21,13 @@ const infoWindow = tauri.window?.getCurrentWindow?.() ?? null;
 const body = document.getElementById("s-body");
 const copyButton = /** @type {HTMLButtonElement} */ (document.getElementById("info-copy"));
 
+// ビューアで I を押して開いた直後に、フォーカス移動に伴う同じキー入力で
+// すぐ閉じてしまうのを防ぐため、表示・フォーカスされた時刻を覚えておく
+let openedAt = performance.now();
+function markOpened() {
+  openedAt = performance.now();
+}
+
 // 閉じても破棄はされず（Rust 側で隠すだけ）、次に開くときは同じウィンドウを使う
 function closeWindow() {
   infoWindow?.close().catch(() => {});
@@ -23,9 +35,11 @@ function closeWindow() {
 
 document.getElementById("s-close").addEventListener("click", closeWindow);
 window.addEventListener("keydown", (e) => {
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
   // ビューアと同じ I でも閉じる（開け閉めを同じキーでできるように）
-  if (e.key === "Escape" || e.key === "i" || e.key === "I") closeWindow();
+  if (shouldCloseInfoOnKey(e, openedAt, performance.now())) {
+    e.preventDefault();
+    closeWindow();
+  }
 });
 window.addEventListener("contextmenu", (e) => e.preventDefault());
 
@@ -36,15 +50,40 @@ winEl.classList.toggle("mac", IS_MAC);
 function syncActive() {
   winEl.classList.toggle("inactive", !document.hasFocus());
 }
-window.addEventListener("focus", syncActive);
+window.addEventListener("focus", () => {
+  markOpened();
+  syncActive();
+});
 window.addEventListener("blur", syncActive);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    markOpened();
+    requestAnimationFrame(updateLongItemToggles);
+  }
+});
+window.addEventListener("resize", () => {
+  if (renderedLongItems.length) requestAnimationFrame(updateLongItemToggles);
+});
 syncActive();
 
 /** @type {import("./types.d.ts").MediaInfo | null} */
 let shown = null;
+/** @type {Array<{ value: HTMLElement, toggle: HTMLButtonElement }>} */
+let renderedLongItems = [];
+
+function updateLongItemToggles() {
+  for (const item of renderedLongItems) {
+    if (item.value.classList.contains("expanded")) {
+      item.toggle.hidden = false;
+      continue;
+    }
+    item.toggle.hidden = item.value.scrollHeight <= item.value.clientHeight + 2;
+  }
+}
 
 function message(text, className = "info-message") {
   shown = null;
+  renderedLongItems = [];
   copyButton.hidden = true;
   body.replaceChildren();
   const el = document.createElement("div");
@@ -53,9 +92,51 @@ function message(text, className = "info-message") {
   body.appendChild(el);
 }
 
+/** @param {string} text */
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // クリップボード API が使えないときは、隠したテキスト欄を選んでコピーする
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  }
+}
+
+/** @type {WeakMap<HTMLButtonElement, number>} */
+const copyTimers = new WeakMap();
+
+/**
+ * ボタン押下時のコピーと一時フィードバック（「コピーしました」）をまとめて扱う
+ * @param {HTMLButtonElement} button
+ * @param {string} text
+ */
+async function copyWithFeedback(button, text) {
+  const ok = await copyText(text);
+  button.textContent = ok ? "コピーしました" : "コピーできません";
+  const prev = copyTimers.get(button);
+  if (prev != null) clearTimeout(prev);
+  copyTimers.set(
+    button,
+    window.setTimeout(() => {
+      button.textContent = "コピー";
+      copyTimers.delete(button);
+    }, 1500)
+  );
+}
+
 /** @param {import("./types.d.ts").MediaInfo} info */
 function render(info) {
   shown = info;
+  renderedLongItems = [];
   copyButton.hidden = false;
   body.replaceChildren();
   const head = document.createElement("div");
@@ -76,17 +157,58 @@ function render(info) {
     title.textContent = section.title;
     body.appendChild(title);
     for (const row of section.rows) {
+      const text = row.time != null ? formatInfoTime(row.time) : row.value;
       const line = document.createElement("div");
-      line.className = "info-row";
       const label = document.createElement("span");
       label.className = "info-label";
       label.textContent = row.label;
-      const value = document.createElement("span");
-      value.className = "info-value";
-      value.textContent = row.time != null ? formatInfoTime(row.time) : row.value;
-      line.append(label, value);
+
+      if (isLongInfoValue(text)) {
+        line.className = "info-row long";
+        const rowHead = document.createElement("div");
+        rowHead.className = "info-long-head";
+        const actions = document.createElement("div");
+        actions.className = "info-long-actions";
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "info-mini-btn";
+        toggleBtn.textContent = "すべて表示";
+        toggleBtn.hidden = true;
+
+        const itemCopy = document.createElement("button");
+        itemCopy.type = "button";
+        itemCopy.className = "info-mini-btn";
+        itemCopy.textContent = "コピー";
+        itemCopy.addEventListener("click", () => {
+          copyWithFeedback(itemCopy, text);
+        });
+
+        const value = document.createElement("div");
+        value.className = "info-long-value";
+        value.textContent = text;
+        toggleBtn.addEventListener("click", () => {
+          const expanded = value.classList.toggle("expanded");
+          toggleBtn.textContent = expanded ? "折りたたむ" : "すべて表示";
+        });
+
+        actions.append(toggleBtn, itemCopy);
+        rowHead.append(label, actions);
+        line.append(rowHead, value);
+        renderedLongItems.push({ value, toggle: toggleBtn });
+      } else {
+        line.className = "info-row";
+        const value = document.createElement("span");
+        value.className = "info-value";
+        value.textContent = text;
+        line.append(label, value);
+      }
       body.appendChild(line);
     }
+  }
+  // 描画後にボックスから溢れる項目だけ「すべて表示」を出す
+  if (renderedLongItems.length) {
+    requestAnimationFrame(updateLongItemToggles);
   }
 }
 
@@ -119,7 +241,10 @@ async function load(target) {
 
 // 開き直したとき（同じファイルでも）は Rust 側が改めて送ってくるので、そのたびに読み直す
 infoWindow
-  ?.listen("info-target", (/** @type {{ payload: any }} */ event) => load(event.payload ?? null))
+  ?.listen("info-target", (/** @type {{ payload: any }} */ event) => {
+    markOpened();
+    load(event.payload ?? null);
+  })
   .catch(() => {});
 
 invoke("get_info_target")
@@ -131,28 +256,9 @@ invoke("get_info_target")
   .catch(() => message("ファイルを表示していません"));
 
 // すべての情報をテキストでコピーする
-copyButton.addEventListener("click", async () => {
+copyButton.addEventListener("click", () => {
   if (!shown) return;
-  const text = infoToText(shown);
-  let ok = false;
-  try {
-    await navigator.clipboard.writeText(text);
-    ok = true;
-  } catch {
-    // クリップボード API が使えないときは、隠したテキスト欄を選んでコピーする
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    ok = document.execCommand("copy");
-    area.remove();
-  }
-  copyButton.textContent = ok ? "コピーしました" : "コピーできません";
-  setTimeout(() => {
-    copyButton.textContent = "コピー";
-  }, 1500);
+  copyWithFeedback(copyButton, infoToText(shown));
 });
 
 // 配色は設定ウィンドウと同じく設定の背景色から作り、変わったら追従する。
