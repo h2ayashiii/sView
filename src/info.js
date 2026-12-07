@@ -56,15 +56,34 @@ window.addEventListener("focus", () => {
 });
 window.addEventListener("blur", syncActive);
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) markOpened();
+  if (!document.hidden) {
+    markOpened();
+    requestAnimationFrame(updateLongItemToggles);
+  }
+});
+window.addEventListener("resize", () => {
+  if (renderedLongItems.length) requestAnimationFrame(updateLongItemToggles);
 });
 syncActive();
 
 /** @type {import("./types.d.ts").MediaInfo | null} */
 let shown = null;
+/** @type {Array<{ value: HTMLElement, toggle: HTMLButtonElement }>} */
+let renderedLongItems = [];
+
+function updateLongItemToggles() {
+  for (const item of renderedLongItems) {
+    if (item.value.classList.contains("expanded")) {
+      item.toggle.hidden = false;
+      continue;
+    }
+    item.toggle.hidden = item.value.scrollHeight <= item.value.clientHeight + 2;
+  }
+}
 
 function message(text, className = "info-message") {
   shown = null;
+  renderedLongItems = [];
   copyButton.hidden = true;
   body.replaceChildren();
   const el = document.createElement("div");
@@ -92,6 +111,9 @@ async function copyText(text) {
   }
 }
 
+/** @type {WeakMap<HTMLButtonElement, number>} */
+const copyTimers = new WeakMap();
+
 /**
  * ボタン押下時のコピーと一時フィードバック（「コピーしました」）をまとめて扱う
  * @param {HTMLButtonElement} button
@@ -100,14 +122,21 @@ async function copyText(text) {
 async function copyWithFeedback(button, text) {
   const ok = await copyText(text);
   button.textContent = ok ? "コピーしました" : "コピーできません";
-  setTimeout(() => {
-    button.textContent = "コピー";
-  }, 1500);
+  const prev = copyTimers.get(button);
+  if (prev != null) clearTimeout(prev);
+  copyTimers.set(
+    button,
+    window.setTimeout(() => {
+      button.textContent = "コピー";
+      copyTimers.delete(button);
+    }, 1500)
+  );
 }
 
 /** @param {import("./types.d.ts").MediaInfo} info */
 function render(info) {
   shown = info;
+  renderedLongItems = [];
   copyButton.hidden = false;
   body.replaceChildren();
   const head = document.createElement("div");
@@ -121,8 +150,6 @@ function render(info) {
     warn.textContent = `一部の情報を読めませんでした: ${info.warning}`;
     body.appendChild(warn);
   }
-  /** @type {Array<{ value: HTMLElement, toggle: HTMLButtonElement }>} */
-  const longItems = [];
   for (const section of info.sections) {
     if (!section.rows.length) continue;
     const title = document.createElement("div");
@@ -168,7 +195,7 @@ function render(info) {
         actions.append(toggleBtn, itemCopy);
         rowHead.append(label, actions);
         line.append(rowHead, value);
-        longItems.push({ value, toggle: toggleBtn });
+        renderedLongItems.push({ value, toggle: toggleBtn });
       } else {
         line.className = "info-row";
         const value = document.createElement("span");
@@ -180,14 +207,8 @@ function render(info) {
     }
   }
   // 描画後にボックスから溢れる項目だけ「すべて表示」を出す
-  if (longItems.length) {
-    requestAnimationFrame(() => {
-      for (const item of longItems) {
-        if (item.value.scrollHeight > item.value.clientHeight + 2) {
-          item.toggle.hidden = false;
-        }
-      }
-    });
+  if (renderedLongItems.length) {
+    requestAnimationFrame(updateLongItemToggles);
   }
 }
 

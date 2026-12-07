@@ -424,6 +424,7 @@ fn exif_user_comment(exif: &exif::Exif) -> Option<String> {
     let field = exif.get_field(Tag::UserComment, In::PRIMARY)?;
     let raw = match &field.value {
         Value::Undefined(bytes, _) => {
+            let bytes = &bytes[..bytes.len().min(MAX_META_CHUNK_BYTES)];
             if let Some(rest) = bytes.strip_prefix(b"ASCII\0\0\0") {
                 decode_utf8_or_latin1(rest)
             } else if let Some(rest) = bytes.strip_prefix(b"UNICODE\0") {
@@ -441,7 +442,7 @@ fn exif_user_comment(exif: &exif::Exif) -> Option<String> {
         }
         Value::Ascii(parts) => parts
             .iter()
-            .map(|p| decode_utf8_or_latin1(p))
+            .map(|p| decode_utf8_or_latin1(&p[..p.len().min(MAX_META_CHUNK_BYTES)]))
             .collect::<Vec<_>>()
             .join("\n"),
         _ => return None,
@@ -592,24 +593,24 @@ fn read_jpeg_metadata<R: BufRead + Seek>(r: &mut R) -> Vec<(String, String)> {
         if out.len() >= MAX_META_ROWS {
             break;
         }
-        // マーカー開始の 0xFF を探す
-        loop {
-            if r.read_exact(&mut byte).is_err() {
-                return out;
-            }
-            if byte[0] == 0xFF {
-                break;
-            }
+        // セグメント境界は必ず 0xFF（マーカー開始）。そうでなければ壊れたファイルとみなす
+        if r.read_exact(&mut byte).is_err() || byte[0] != 0xFF {
+            break;
         }
-        // 連続する 0xFF パディングを読み飛ばしてマーカー種別を得る
-        let marker = loop {
+        // 連続する 0xFF パディングを読み飛ばしてマーカー種別を得る（上限付き）
+        let mut marker = 0xFF;
+        for _ in 0..256 {
             if r.read_exact(&mut byte).is_err() {
                 return out;
             }
             if byte[0] != 0xFF {
-                break byte[0];
+                marker = byte[0];
+                break;
             }
-        };
+        }
+        if marker == 0xFF {
+            break;
+        }
         // EOI（終了）または SOS（画像データ開始）で打ち切り
         if marker == 0xD9 || marker == 0xDA {
             break;
