@@ -30,7 +30,10 @@ pub(crate) fn with_archive<T>(
     let meta = fs::metadata(path).map_err(|e| format!("書庫を開けません: {e}"))?;
     let stamp = (meta.modified().ok(), meta.len());
 
-    let mut slot = cache.0.lock().unwrap();
+    let mut slot = cache
+        .0
+        .lock()
+        .map_err(|_| "書庫キャッシュを取得できません".to_string())?;
     let fresh = slot
         .as_ref()
         .is_some_and(|a| a.path == path && a.stamp == stamp);
@@ -46,6 +49,34 @@ pub(crate) fn with_archive<T>(
         });
     }
     f(&mut slot.as_mut().expect("just inserted").zip)
+}
+
+/// 展開時の初期確保サイズの上限（ヘッダの申告サイズをそのまま確保して巨大メモリを掴まない）
+const INITIAL_CAPACITY_CAP: usize = 16 * 1024 * 1024;
+
+/// 書庫エントリを実バイト数の上限 `max_bytes` まで安全に読み込む。
+/// ZIP ヘッダの展開サイズは偽装できるため、`take(max_bytes + 1)` で実際の展開量も制限する
+pub(crate) fn read_zip_bounded(
+    reader: impl Read,
+    declared_size: u64,
+    entry: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    if declared_size > max_bytes {
+        return Err(format!("ファイルが大きすぎます ({entry})"));
+    }
+    let cap = usize::try_from(declared_size)
+        .unwrap_or(INITIAL_CAPACITY_CAP)
+        .min(INITIAL_CAPACITY_CAP);
+    let mut buf = Vec::with_capacity(cap);
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("書庫内のファイルを読めません ({entry}): {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("ファイルが大きすぎます ({entry})"));
+    }
+    Ok(buf)
 }
 
 /// 全エントリが共有する先頭フォルダを返す（末尾に "/" を含む）。
@@ -119,17 +150,11 @@ pub(crate) fn read_archive_entry(
         return Err(format!("対応していないファイル形式です: {entry}"));
     }
     with_archive(path, cache, |zip| {
-        let mut file = zip
+        let file = zip
             .by_name(entry)
             .map_err(|e| format!("書庫内のファイルを開けません ({entry}): {e}"))?;
         let size = file.size();
-        if size > MAX_ENTRY_BYTES {
-            return Err(format!("ファイルが大きすぎます ({entry})"));
-        }
-        let mut buf = Vec::with_capacity(size as usize);
-        file.read_to_end(&mut buf)
-            .map_err(|e| format!("書庫内のファイルを読めません ({entry}): {e}"))?;
-        Ok(buf)
+        read_zip_bounded(file, size, entry, MAX_ENTRY_BYTES)
     })
 }
 

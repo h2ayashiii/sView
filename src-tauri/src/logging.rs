@@ -55,7 +55,9 @@ pub(crate) fn sanitize_dialog_text(message: &str) -> String {
     message
         .chars()
         .map(|c| match c {
-            '\'' | '"' | '\\' | '`' | '$' => ' ',
+            // PowerShell はスマートクォート（‘ ’ ‚ ‛ 等）も文字列終端として解釈するため併せて除く
+            '\'' | '"' | '\\' | '`' | '$' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}'
+            | '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => ' ',
             c if c.is_control() => ' ',
             c => c,
         })
@@ -130,11 +132,17 @@ pub(crate) fn reveal_in_file_manager(path: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     let result = {
-        // explorer は選択に成功しても非 0 を返すことがあるため、起動できたかだけを見る
-        Command::new("explorer")
-            .arg(format!("/select,{}", target.display()))
-            .spawn()
-            .map(|_| ())
+        // カンマ等を含むパスでも確実に選択できるよう Shell API を優先し、
+        // 失敗したときだけ explorer /select へフォールバックする
+        if crate::platform::windows::win_shell::reveal_in_explorer(&target) {
+            Ok(())
+        } else {
+            // explorer は選択に成功しても非 0 を返すことがあるため、起動できたかだけを見る
+            Command::new("explorer")
+                .arg(format!("/select,{}", target.display()))
+                .spawn()
+                .map(|_| ())
+        }
     };
 
     #[cfg(target_os = "macos")]

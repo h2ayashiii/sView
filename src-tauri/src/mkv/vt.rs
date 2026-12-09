@@ -767,7 +767,14 @@ impl VideoEncoder for VtH264Encoder {
                 "ピクセルバッファをロックできません (CVReturn {lock_status})"
             ));
         }
-        let copy_res = (|| -> Result<(), String> {
+        struct PixelBufferLock(CVPixelBufferRef);
+        impl Drop for PixelBufferLock {
+            fn drop(&mut self) {
+                unsafe { CVPixelBufferUnlockBaseAddress(self.0, 0) };
+            }
+        }
+        {
+            let _lock_guard = PixelBufferLock(pb);
             let y_ptr = unsafe { CVPixelBufferGetBaseAddressOfPlane(pb, 0) };
             let uv_ptr = unsafe { CVPixelBufferGetBaseAddressOfPlane(pb, 1) };
             let y_stride = unsafe { CVPixelBufferGetBytesPerRowOfPlane(pb, 0) };
@@ -777,8 +784,14 @@ impl VideoEncoder for VtH264Encoder {
             }
             let h = self.height as usize;
             let uv_h = h.div_ceil(2);
-            let dst_y = unsafe { std::slice::from_raw_parts_mut(y_ptr, y_stride * h) };
-            let dst_uv = unsafe { std::slice::from_raw_parts_mut(uv_ptr, uv_stride * uv_h) };
+            let y_len = y_stride
+                .checked_mul(h)
+                .ok_or_else(|| "ピクセルバッファのサイズが不正です".to_string())?;
+            let uv_len = uv_stride
+                .checked_mul(uv_h)
+                .ok_or_else(|| "ピクセルバッファのサイズが不正です".to_string())?;
+            let dst_y = unsafe { std::slice::from_raw_parts_mut(y_ptr, y_len) };
+            let dst_uv = unsafe { std::slice::from_raw_parts_mut(uv_ptr, uv_len) };
             copy_frame_to_nv12(
                 frame,
                 self.width as usize,
@@ -788,10 +801,7 @@ impl VideoEncoder for VtH264Encoder {
                 dst_uv,
                 uv_stride,
             );
-            Ok(())
-        })();
-        unsafe { CVPixelBufferUnlockBaseAddress(pb, 0) };
-        copy_res?;
+        }
 
         if let Some(c) = frame.color.or(self.color) {
             let (pri, trc, mtrx) = cv_color_keys(c);

@@ -173,6 +173,72 @@ pub(crate) mod win_assoc {
     }
 }
 
+/// Windows: Shell API でエクスプローラーの対象ファイルを選択状態にして開く。
+/// `explorer /select,<path>` はファイル名にカンマを含むと引数解釈が崩れるため、
+/// まず `SHOpenFolderAndSelectItems` を使い、失敗時のみフォールバックする
+pub(crate) mod win_shell {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    struct CoGuard(bool);
+    impl Drop for CoGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct PidlGuard(*mut c_void);
+    impl Drop for PidlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ILFree(self.0) };
+            }
+        }
+    }
+
+    /// 選択して開けたら true（失敗時は呼び出し側で `explorer /select` にフォールバックする）
+    pub fn reveal_in_explorer(path: &Path) -> bool {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            )
+        };
+        let _co = CoGuard(hr >= 0);
+        let pidl = PidlGuard(unsafe { ILCreateFromPathW(wide.as_ptr()) });
+        if pidl.0.is_null() {
+            return false;
+        }
+        // cidl = 0 かつ apidl = NULL で、pidl 自身が指すファイル／フォルダを親フォルダ内で選択する
+        unsafe { SHOpenFolderAndSelectItems(pidl.0, 0, std::ptr::null(), 0) >= 0 }
+    }
+}
+
 /// Windows: 「メディアに合わせる」で端・角を引っ張っている間、OS が大きさを
 /// 決める前（WM_SIZING）に縦横比へ合わせる。
 ///
@@ -201,6 +267,7 @@ pub(crate) mod win_sizing {
     #[link(name = "comctl32")]
     unsafe extern "system" {
         fn SetWindowSubclass(hwnd: Hwnd, proc: SubclassProc, id: usize, data: usize) -> i32;
+        fn RemoveWindowSubclass(hwnd: Hwnd, proc: SubclassProc, id: usize) -> i32;
         fn DefSubclassProc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
     }
 
@@ -211,6 +278,7 @@ pub(crate) mod win_sizing {
         fn GetDpiForWindow(hwnd: Hwnd) -> u32;
     }
 
+    const WM_NCDESTROY: u32 = 0x0082;
     const WM_SIZING: u32 = 0x0214;
     const WMSZ_LEFT: usize = 1;
     const WMSZ_RIGHT: usize = 2;
@@ -230,7 +298,7 @@ pub(crate) mod win_sizing {
 
     pub fn install(window: &WebviewWindow) -> Result<(), String> {
         let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as Hwnd;
-        // サブクラスはウィンドウと同じだけ生きるので、AppHandle とラベルは手放さない
+        // サブクラスはウィンドウ破棄時（WM_NCDESTROY）に解放する
         let data = Box::into_raw(Box::new(Target {
             app: window.app_handle().clone(),
             label: window.label().to_string(),
@@ -247,13 +315,26 @@ pub(crate) mod win_sizing {
         msg: u32,
         wparam: usize,
         lparam: isize,
-        _id: usize,
+        id: usize,
         data: usize,
     ) -> isize {
+        if msg == WM_NCDESTROY {
+            unsafe { RemoveWindowSubclass(hwnd, proc, id) };
+            if data != 0 {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(unsafe { Box::from_raw(data as *mut Target) });
+                }));
+            }
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
         if msg == WM_SIZING && lparam != 0 && data != 0 {
-            let target = unsafe { &*(data as *const Target) };
-            let rect = unsafe { &mut *(lparam as *mut Rect) };
-            if constrain(target, hwnd, wparam, rect) {
+            let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let target = unsafe { &*(data as *const Target) };
+                let rect = unsafe { &mut *(lparam as *mut Rect) };
+                constrain(target, hwnd, wparam, rect)
+            }))
+            .unwrap_or(false);
+            if handled {
                 return 1;
             }
         }

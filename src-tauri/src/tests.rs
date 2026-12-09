@@ -3019,3 +3019,30 @@ fn info_reads_audio_properties() {
     assert!(info.warning.is_some());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn read_zip_bounded_enforces_actual_size_limit() {
+    // 上限以内はそのまま読める
+    let ok = crate::archive::read_zip_bounded(std::io::Cursor::new(b"hello"), 5, "a.png", 10)
+        .expect("上限以内は成功するはず");
+    assert_eq!(ok, b"hello");
+
+    // 申告サイズが上限を超える場合は即座に拒否される
+    let err = crate::archive::read_zip_bounded(std::io::Cursor::new(b"hi"), 11, "big.png", 10)
+        .unwrap_err();
+    assert!(err.contains("大きすぎます"));
+
+    // ヘッダの申告サイズが小さくても、実展開バイト数が上限を超えたら打ち切る（Zip Bomb 対策）
+    let mut cursor = std::io::Cursor::new(vec![b'x'; 100]);
+    let err = crate::archive::read_zip_bounded(&mut cursor, 4, "bomb.png", 10).unwrap_err();
+    assert!(err.contains("大きすぎます"));
+    // max_bytes + 1 バイトで読み込みを止めており、残りまで展開しないこと
+    assert_eq!(cursor.position(), 11);
+}
+
+#[test]
+fn sanitize_dialog_text_strips_smart_quotes() {
+    let sanitized =
+        sanitize_dialog_text("失敗: \u{2018}test\u{2019} \u{201C}foo\u{201D} \u{201A}bar\u{201B}");
+    assert_eq!(sanitized, "失敗: test foo bar");
+}
