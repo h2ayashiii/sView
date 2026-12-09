@@ -9,14 +9,14 @@ pub(crate) mod image;
 pub(crate) mod video;
 
 use std::fs;
-use std::io::{BufRead, Read, Seek};
+use std::io::{BufRead, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-use crate::archive::{ArchiveCache, with_archive};
+use crate::archive::{ArchiveCache, read_zip_bounded, with_archive};
 use crate::media::{MAX_ENTRY_BYTES, MediaKind, is_image, media_kind};
 use format::{format_bytes, format_utc};
 
@@ -148,7 +148,7 @@ fn archive_entry(
         return Err(format!("対応していないファイル形式です: {entry}"));
     }
     with_archive(archive, cache, |zip| {
-        let mut file = zip
+        let file = zip
             .by_name(entry)
             .map_err(|e| format!("書庫内のファイルを開けません ({entry}): {e}"))?;
         let size = file.size();
@@ -179,9 +179,7 @@ fn archive_entry(
                 ),
             );
         }
-        let mut buf = Vec::with_capacity(size as usize);
-        file.read_to_end(&mut buf)
-            .map_err(|e| format!("書庫内のファイルを読めません ({entry}): {e}"))?;
+        let buf = read_zip_bounded(file, size, entry, MAX_ENTRY_BYTES)?;
         Ok((section, buf))
     })
 }

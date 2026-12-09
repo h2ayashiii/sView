@@ -292,7 +292,10 @@ pub(crate) fn forget_window(window: &tauri::Window) {
     app.state::<FolderWatcher>().remove(label);
     app.state::<MkvStreams>().remove_window(label);
     #[cfg(target_os = "macos")]
-    mac_sizing::uninstall(window);
+    {
+        mac_sizing::uninstall(window);
+        mac_pointer::uninstall(window);
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

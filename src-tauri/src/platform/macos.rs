@@ -128,7 +128,7 @@ pub(crate) mod mac_assoc {
 /// 非アクティブ中の移動は `pointer-moved` として送る。アクティブ中の移動は
 /// WebView の mousemove が届くので送らない
 pub(crate) mod mac_pointer {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::time::{Duration, Instant};
 
     use objc2::rc::Retained;
@@ -136,12 +136,24 @@ pub(crate) mod mac_pointer {
     use objc2::{
         AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     };
-    use objc2_app_kit::{NSEvent, NSTrackingArea, NSTrackingAreaOptions, NSWindow};
+    use objc2_app_kit::{NSEvent, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow};
     use objc2_foundation::NSRect;
     use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
     /// 非アクティブ中の移動を送る最短間隔（表示を出し直すだけなので粗くてよい）
     const MOVE_INTERVAL: Duration = Duration::from_millis(100);
+
+    struct Installed {
+        label: String,
+        view: Retained<NSView>,
+        area: Retained<NSTrackingArea>,
+        _tracker: Retained<PointerTracker>,
+    }
+
+    // install / uninstall はともにメインスレッドで呼ばれるため、ロック不要の thread_local で保持する
+    thread_local! {
+        static TRACKERS: RefCell<Vec<Installed>> = const { RefCell::new(Vec::new()) };
+    }
 
     struct Ivars {
         app: AppHandle,
@@ -212,9 +224,10 @@ pub(crate) mod mac_pointer {
             .contentView()
             .ok_or("ウィンドウの content view がありません")?;
 
+        let label = window.label().to_string();
         let tracker = PointerTracker::alloc(mtm).set_ivars(Ivars {
             app: window.app_handle().clone(),
-            label: window.label().to_string(),
+            label: label.clone(),
             window: ns_window,
             last_move: Cell::new(None),
         });
@@ -237,11 +250,34 @@ pub(crate) mod mac_pointer {
             )
         };
         view.addTrackingArea(&area);
-        // NSTrackingArea は owner を保持しないので、owner はわざと解放しない
-        // （ウィンドウを閉じたあとに呼ばれても解放済みのものを触らないように。
-        // ウィンドウ 1 枚につき小さなオブジェクト 1 つが残るだけ）
-        std::mem::forget(tracker);
+        // NSTrackingArea は owner を保持しないため、閉じるまでここで生かし、
+        // 閉じるときに uninstall で removeTrackingArea してから解放する（NSWindow の強参照を残さない）
+        TRACKERS.with(|list| {
+            list.borrow_mut().push(Installed {
+                label,
+                view,
+                area,
+                _tracker: tracker,
+            });
+        });
         Ok(())
+    }
+
+    /// 閉じるウィンドウの追跡範囲を外し、PointerTracker と NSWindow への強参照を解放する。
+    /// メインスレッドで呼ぶ
+    pub fn uninstall(window: &tauri::Window) {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        let label = window.label();
+        let removed = TRACKERS.with(|list| {
+            let mut list = list.borrow_mut();
+            let pos = list.iter().position(|e| e.label == label)?;
+            Some(list.swap_remove(pos))
+        });
+        if let Some(entry) = removed {
+            entry.view.removeTrackingArea(&entry.area);
+        }
     }
 }
 
