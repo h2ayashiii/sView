@@ -73,6 +73,22 @@
         "visible": false,
         "transparent": true,
         "dragDropEnabled": false
+      },
+      {
+        "label": "ffmpeg",
+        "create": false,
+        "title": "sView の FFmpeg 連携",
+        "url": "ffmpeg.html",
+        "width": 520,
+        "height": 520,
+        "minWidth": 420,
+        "minHeight": 340,
+        "center": true,
+        "resizable": true,
+        "decorations": false,
+        "visible": false,
+        "transparent": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {

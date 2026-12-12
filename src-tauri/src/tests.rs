@@ -3046,3 +3046,205 @@ fn sanitize_dialog_text_strips_smart_quotes() {
         sanitize_dialog_text("失敗: \u{2018}test\u{2019} \u{201C}foo\u{201D} \u{201A}bar\u{201B}");
     assert_eq!(sanitized, "失敗: test foo bar");
 }
+
+#[test]
+fn ffmpeg_normalize_input_path_trims_and_unquotes() {
+    use crate::ffmpeg::normalize_input_path;
+
+    assert_eq!(normalize_input_path(""), "");
+    assert_eq!(normalize_input_path("   "), "");
+    assert_eq!(
+        normalize_input_path("  /opt/homebrew/bin/ffmpeg  "),
+        "/opt/homebrew/bin/ffmpeg"
+    );
+    assert_eq!(
+        normalize_input_path("\"C:\\ffmpeg\\bin\\ffmpeg.exe\""),
+        "C:\\ffmpeg\\bin\\ffmpeg.exe"
+    );
+    assert_eq!(
+        normalize_input_path("  '/usr/local/bin/ffmpeg'  "),
+        "/usr/local/bin/ffmpeg"
+    );
+    // 片側だけの引用符は剥がさない
+    assert_eq!(normalize_input_path("\"unbalanced"), "\"unbalanced");
+}
+
+#[test]
+fn ffmpeg_parse_version_handles_valid_and_wrong_binaries() {
+    use crate::ffmpeg::parse_ffmpeg_version;
+
+    let (ver, line) = parse_ffmpeg_version(
+        "ffmpeg version 7.1.1 Copyright (c) 2000-2024 the FFmpeg developers\nbuilt with clang\n",
+    )
+    .expect("標準の FFmpeg 出力を認識できるはず");
+    assert_eq!(ver, "7.1.1");
+    assert_eq!(
+        line,
+        "ffmpeg version 7.1.1 Copyright (c) 2000-2024 the FFmpeg developers"
+    );
+
+    let (ver, _) = parse_ffmpeg_version(
+        "\n  ffmpeg version N-117890-g1234567890-20241120 Copyright (c) 2000-2024\n",
+    )
+    .expect("git ビルドのバージョン文字列も認識できるはず");
+    assert_eq!(ver, "N-117890-g1234567890-20241120");
+
+    let (summary, detail) =
+        parse_ffmpeg_version("ffprobe version 7.1.1 Copyright (c) 2007-2024").unwrap_err();
+    assert!(summary.contains("ffprobe"));
+    assert!(detail.contains("ffmpeg"));
+
+    let (summary, _) =
+        parse_ffmpeg_version("ffplay version 7.1.1 Copyright (c) 2003-2024").unwrap_err();
+    assert!(summary.contains("ffplay"));
+
+    let (summary, _) = parse_ffmpeg_version("GNU bash, version 5.2.21").unwrap_err();
+    assert!(summary.contains("FFmpeg ではない"));
+
+    assert!(parse_ffmpeg_version("   \n\n").is_err());
+}
+
+#[test]
+fn ffmpeg_parse_muxers_and_encoders_extract_expected_capabilities() {
+    use crate::ffmpeg::{parse_encoders, parse_mp4_muxer};
+
+    let muxers = "\
+File formats:
+ D. = Demuxing supported
+ .E = Muxing supported
+ --
+  E matroska        Matroska
+  E mp4             MP4 (MPEG-4 Part 14)
+  E webm            WebM
+";
+    assert!(parse_mp4_muxer(muxers));
+
+    let no_mp4 = "\
+File formats:
+ --
+  E matroska        Matroska
+  E webm            WebM
+";
+    assert!(!parse_mp4_muxer(no_mp4));
+
+    let encoders = "\
+Encoders:
+ V..... = Video
+ A..... = Audio
+ S..... = Subtitle
+ ------
+ V....D libx264              libx264 H.264 / AVC
+ V....D h264_nvenc           NVIDIA NVENC H.264 encoder
+ V....D h264_videotoolbox    VideoToolbox H.264 Encoder
+ A....D libopus              libopus Opus
+ A....D aac                  AAC (Advanced Audio Coding)
+ S..... srt                  SubRip subtitle
+";
+    let (hw, sw, audio) = parse_encoders(encoders);
+    assert_eq!(hw, vec!["h264_videotoolbox", "h264_nvenc"]);
+    assert_eq!(sw, vec!["libx264"]);
+    assert_eq!(audio, vec!["aac", "libopus"]);
+}
+
+#[test]
+fn ffmpeg_check_path_rejects_empty_missing_and_directory() {
+    use std::time::Duration;
+
+    use crate::ffmpeg::check_ffmpeg_path;
+
+    let empty = check_ffmpeg_path("   ", Duration::from_secs(1));
+    assert!(!empty.ok);
+    assert!(empty.error.is_some());
+
+    let dir = test_dir("ffmpeg_validate");
+    let missing = check_ffmpeg_path(
+        &dir.join("no-such-ffmpeg").to_string_lossy(),
+        Duration::from_secs(1),
+    );
+    assert!(!missing.ok);
+    assert!(missing.summary.contains("見つかりません"));
+
+    let is_dir = check_ffmpeg_path(&dir.to_string_lossy(), Duration::from_secs(1));
+    assert!(!is_dir.ok);
+    assert!(is_dir.summary.contains("実行ファイルではありません"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn ffmpeg_check_path_runs_script_and_enforces_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use crate::ffmpeg::check_ffmpeg_path;
+
+    let dir = test_dir("ffmpeg_exec");
+
+    // 正常な偽 ffmpeg スクリプト
+    let fake_ffmpeg = dir.join("ffmpeg");
+    fs::write(
+        &fake_ffmpeg,
+        "#!/bin/sh\n\
+         case \"$2\" in\n\
+           -version)\n\
+             echo 'ffmpeg version 7.1.1 Copyright (c) 2000-2024 the FFmpeg developers'\n\
+             ;;\n\
+           -muxers)\n\
+             printf 'File formats:\\n --\\n  E mp4 MP4\\n'\n\
+             ;;\n\
+           -encoders)\n\
+             printf 'Encoders:\\n ------\\n V....D h264_videotoolbox VT\\n V....D libx264 x264\\n A....D aac AAC\\n'\n\
+             ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let res = check_ffmpeg_path(&fake_ffmpeg.to_string_lossy(), Duration::from_secs(3));
+    assert!(res.ok, "unexpected error: {:?}", res.error);
+    assert_eq!(res.version.as_deref(), Some("7.1.1"));
+    let cap = res.capabilities.expect("capabilities があるはず");
+    assert!(cap.mp4_muxer);
+    assert_eq!(cap.video_hw_encoders, vec!["h264_videotoolbox"]);
+    assert_eq!(cap.video_sw_encoders, vec!["libx264"]);
+    assert_eq!(cap.audio_encoders, vec!["aac"]);
+
+    // 実行権限が無いファイルは実行前に拒否される
+    let no_exec = dir.join("no_exec");
+    fs::write(&no_exec, "#!/bin/sh\necho hi\n").unwrap();
+    fs::set_permissions(&no_exec, fs::Permissions::from_mode(0o644)).unwrap();
+    let res = check_ffmpeg_path(&no_exec.to_string_lossy(), Duration::from_secs(1));
+    assert!(!res.ok);
+    assert!(res.summary.contains("実行権限"));
+
+    // ffprobe を誤指定した場合
+    let fake_ffprobe = dir.join("ffprobe");
+    fs::write(
+        &fake_ffprobe,
+        "#!/bin/sh\necho 'ffprobe version 7.1.1 Copyright (c) 2007-2024'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+    let res = check_ffmpeg_path(&fake_ffprobe.to_string_lossy(), Duration::from_secs(2));
+    assert!(!res.ok);
+    assert!(res.summary.contains("ffprobe"));
+
+    // 異常終了するプログラム
+    let failing = dir.join("failing");
+    fs::write(&failing, "#!/bin/sh\necho 'bad arg' >&2\nexit 2\n").unwrap();
+    fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+    let res = check_ffmpeg_path(&failing.to_string_lossy(), Duration::from_secs(2));
+    assert!(!res.ok);
+    assert!(res.error.as_deref().unwrap_or("").contains("bad arg"));
+
+    // 応答が返らないプログラムはタイムアウトで打ち切る
+    let hanging = dir.join("hanging");
+    fs::write(&hanging, "#!/bin/sh\nsleep 10\n").unwrap();
+    fs::set_permissions(&hanging, fs::Permissions::from_mode(0o755)).unwrap();
+    let res = check_ffmpeg_path(&hanging.to_string_lossy(), Duration::from_millis(150));
+    assert!(!res.ok);
+    assert!(res.summary.contains("応答がありません"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

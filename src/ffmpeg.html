@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>sView の FFmpeg 連携</title>
+  <link rel="stylesheet" href="settings.css" />
+</head>
+<body>
+  <div id="win">
+    <!-- 設定ウィンドウと同じ枠なしの見た目（settings.css を共用） -->
+    <div id="s-titlebar" data-tauri-drag-region>
+      <span id="s-title" data-tauri-drag-region>FFmpeg 連携</span>
+      <button id="s-close" title="閉じる (Esc)" aria-label="閉じる">
+        <span class="i-other" aria-hidden="true">&#x2715;</span>
+        <svg class="i-mac" viewBox="0 0 12 12" aria-hidden="true"><path d="M3.6 3.6l4.8 4.8M8.4 3.6l-4.8 4.8" /></svg>
+      </button>
+    </div>
+
+    <div id="s-body">
+      <div class="ff-notice">
+        sView に FFmpeg は同梱していません。ユーザーが独自に導入した FFmpeg の実行ファイルを指定する補助機能です（利用は自己責任となります）。FFmpeg を利用する各機能は今後順次対応予定です。
+      </div>
+
+      <div class="section-title">実行ファイル</div>
+      <div class="ff-section">
+        <label class="ff-field-label" for="ff-path">FFmpeg のパス</label>
+        <div class="ff-path-row">
+          <input id="ff-path" class="ff-input" type="text" spellcheck="false" autocomplete="off" />
+          <button id="ff-browse" class="ghost" type="button">参照…</button>
+        </div>
+        <p id="ff-path-hint" class="ff-hint"></p>
+        <div class="ff-actions">
+          <button id="ff-clear" class="ghost" type="button">解除</button>
+          <button id="ff-check" class="ghost primary" type="button">確認</button>
+        </div>
+      </div>
+
+      <div class="section-title">確認結果</div>
+      <div id="ff-result" class="ff-result"></div>
+    </div>
+
+    <div id="s-footer">
+      <span id="s-status"></span>
+    </div>
+  </div>
+
+  <script type="module" src="ffmpeg.js"></script>
+</body>
+</html>

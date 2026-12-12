@@ -80,4 +80,29 @@ describe("settings-defs", () => {
     const result = normalizeSettings({ windowSizeMode: "constructor" });
     assert.equal(result.windowSizeMode, "constructor");
   });
+
+  it("全般タブの「操作」と「その他」の間に「機能」があり FFmpeg 連携が入る", () => {
+    const general = SETTINGS_SECTIONS.filter((s) => s.tab === "general");
+    const ids = general.map((s) => s.id);
+    const inputIdx = ids.indexOf("input");
+    const featuresIdx = ids.indexOf("features");
+    const otherIdx = ids.indexOf("other");
+    assert.ok(inputIdx >= 0 && featuresIdx >= 0 && otherIdx >= 0);
+    assert.equal(featuresIdx, inputIdx + 1);
+    assert.equal(otherIdx, featuresIdx + 1);
+    const features = general[featuresIdx];
+    assert.equal(features.label, "機能");
+    const item = features.items.find((i) => i.key === "openFfmpeg");
+    assert.ok(item);
+    assert.equal(item.type, "action");
+    assert.equal(item.action, "openFfmpeg");
+  });
+
+  it("ffmpegPath の既定値は空文字で、保存済みの値はそのまま引き継ぐ", () => {
+    assert.equal(SETTINGS_DEFAULTS.ffmpegPath, "");
+    assert.equal(
+      normalizeSettings({ ffmpegPath: "/opt/homebrew/bin/ffmpeg" }).ffmpegPath,
+      "/opt/homebrew/bin/ffmpeg"
+    );
+  });
 });
