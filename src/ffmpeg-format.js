@@ -128,13 +128,13 @@ export function buildCheckViewModel(result) {
     });
 
     if (!cap.mp4Muxer) {
-      warnings.push("mp4 出力に対応していないビルドのため、一部の再生補助が動かない場合があります");
+      warnings.push("mp4 出力に非対応のため、一部の再生補助が動かない場合があります");
     }
     if (cap.videoHwEncoders.length === 0 && cap.videoSwEncoders.length === 0) {
-      warnings.push("H.264 映像エンコーダが見つかりません（映像の再変換ができない場合があります）");
+      warnings.push("H.264 映像エンコーダが見つかりません（映像の再変換ができません）");
     }
     if (cap.audioEncoders.length === 0) {
-      warnings.push("AAC / Opus 音声エンコーダが見つかりません（音声の変換ができない場合があります）");
+      warnings.push("AAC / Opus 音声エンコーダが見つかりません（音声の変換ができません）");
     }
   }
 
