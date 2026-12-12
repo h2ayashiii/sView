@@ -24,11 +24,9 @@ const ENCODER_LABELS = {
 export function normalizeFfmpegPath(raw) {
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
-  if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'")))
-  ) {
+  const doubleQuoted = trimmed.startsWith('"') && trimmed.endsWith('"');
+  const singleQuoted = trimmed.startsWith("'") && trimmed.endsWith("'");
+  if (trimmed.length >= 2 && (doubleQuoted || singleQuoted)) {
     return trimmed.slice(1, -1).trim();
   }
   return trimmed;

@@ -251,9 +251,7 @@ export const SETTINGS_SECTIONS = [
       {
         key: "openFfmpeg",
         label: "FFmpeg 連携",
-        hint:
-          "ユーザーが独自に導入した FFmpeg の実行ファイルを指定し、バージョンや対応機能を確認します" +
-          "（sView に FFmpeg は同梱していません）",
+        hint: "ユーザーが独自に導入した FFmpeg の実行ファイルを指定し、バージョンや対応機能を確認します（sView に FFmpeg は同梱していません）",
         type: "action",
         action: "openFfmpeg",
         buttonLabel: "設定",

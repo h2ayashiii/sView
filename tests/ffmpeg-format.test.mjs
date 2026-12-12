@@ -58,13 +58,13 @@ describe("ffmpeg-format", () => {
     assert.equal(vm.badge, "確認済み");
     assert.equal(vm.error, null);
     assert.equal(vm.warning, null);
-    const byLabel = Object.fromEntries(vm.rows.map((r) => [r.label, r.value]));
-    assert.equal(byLabel["実行ファイル"], "/opt/homebrew/bin/ffmpeg");
-    assert.equal(byLabel["バージョン"], "7.1.1");
-    assert.equal(byLabel["MP4 出力"], "対応 (mp4)");
-    assert.equal(byLabel["映像 HW 変換"], "VideoToolbox (h264_videotoolbox)");
-    assert.equal(byLabel["映像 CPU 変換"], "libx264 (CPU)");
-    assert.equal(byLabel["音声変換"], "AAC (aac) / Opus (libopus)");
+    const byLabel = new Map(vm.rows.map((r) => [r.label, r.value]));
+    assert.equal(byLabel.get("実行ファイル"), "/opt/homebrew/bin/ffmpeg");
+    assert.equal(byLabel.get("バージョン"), "7.1.1");
+    assert.equal(byLabel.get("MP4 出力"), "対応 (mp4)");
+    assert.equal(byLabel.get("映像 HW 変換"), "VideoToolbox (h264_videotoolbox)");
+    assert.equal(byLabel.get("映像 CPU 変換"), "libx264 (CPU)");
+    assert.equal(byLabel.get("音声変換"), "AAC (aac) / Opus (libopus)");
   });
 
   it("buildCheckViewModel は必要な機能が欠けるビルドで警告を付ける", () => {
