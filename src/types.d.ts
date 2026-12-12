@@ -23,6 +23,7 @@ export interface Settings {
   videoMuted: boolean;
   audioMuted: boolean;
   bookBinding: string;
+  ffmpegPath: string;
   [key: string]: unknown;
 }
 
@@ -109,6 +110,24 @@ export interface AssociationStatus {
   items: AssociationItem[];
 }
 
+export interface FfmpegCapabilities {
+  mp4Muxer: boolean;
+  videoHwEncoders: string[];
+  videoSwEncoders: string[];
+  audioEncoders: string[];
+}
+
+export interface FfmpegCheckResult {
+  ok: boolean;
+  summary: string;
+  error: string | null;
+  path: string;
+  version: string | null;
+  versionLine: string | null;
+  capabilities: FfmpegCapabilities | null;
+  checkedAt: number;
+}
+
 export type RawBytes = ArrayBuffer | Uint8Array | number[];
 
 export interface TauriCommandMap {
@@ -151,6 +170,14 @@ export interface TauriCommandMap {
   open_shortcuts_window: {
     args: Record<never, never>;
     result: undefined;
+  };
+  open_ffmpeg_window: {
+    args: Record<never, never>;
+    result: undefined;
+  };
+  check_ffmpeg: {
+    args: { path: string };
+    result: FfmpegCheckResult;
   };
   reveal_in_file_manager: {
     args: { path: string };

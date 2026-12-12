@@ -91,6 +91,7 @@ function update(key, value) {
 // type: "action" の行から呼ぶ処理。settings-defs.js は本体ウィンドウからも読む
 // 純粋なデータなので、実際の処理はこちら側に置く
 const ACTIONS = {
+  openFfmpeg: () => invoke("open_ffmpeg_window"),
   openLogFolder: () => invoke("open_log_folder"),
   openShortcuts: () => invoke("open_shortcuts_window"),
 };

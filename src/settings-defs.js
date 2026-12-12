@@ -244,6 +244,23 @@ export const SETTINGS_SECTIONS = [
     ],
   },
   {
+    id: "features",
+    tab: "general",
+    label: "機能",
+    items: [
+      {
+        key: "openFfmpeg",
+        label: "FFmpeg 連携",
+        hint:
+          "ユーザーが独自に導入した FFmpeg の実行ファイルを指定し、バージョンや対応機能を確認します" +
+          "（sView に FFmpeg は同梱していません）",
+        type: "action",
+        action: "openFfmpeg",
+        buttonLabel: "設定",
+      },
+    ],
+  },
+  {
     id: "other",
     tab: "general",
     label: "その他",
@@ -268,17 +285,19 @@ export const SETTINGS_SECTIONS = [
   },
 ];
 
-// 設定ウィンドウには出さず、本体だけが読み書きする値。
+// 設定ウィンドウには出さず、本体や別ウィンドウだけが読み書きする値。
 // videoVolume / audioVolume: 再生中の音量（0〜100%）。動画と音楽で別々に持ち、
 // 再生操作のつまみ・↑ ↓ キー・右ボタンを押したまま / Ctrl + ホイールで変える。
 // videoMuted / audioMuted: 消音状態。動画と音楽で別々に持ち、M キーや消音ボタンで変える。
-// bookBinding: 本モードの綴じ方（"left": 左開き / "right": 右開き）。右クリックメニューで変える
+// bookBinding: 本モードの綴じ方（"left": 左開き / "right": 右開き）。右クリックメニューで変える。
+// ffmpegPath: ユーザーが指定した FFmpeg 実行ファイルのパス（未指定なら空文字）。FFmpeg 連携ウィンドウで変える
 export const HIDDEN_DEFAULTS = {
   videoVolume: 100,
   audioVolume: 100,
   videoMuted: false,
   audioMuted: false,
   bookBinding: "left",
+  ffmpegPath: "",
 };
 
 // type: "action" の行はボタンだけで、保存する値を持たない（default がない）。

@@ -34,7 +34,10 @@ sView/
 │   ├── info.html            # ファイルの情報ウィンドウ（右クリックメニュー / I キーで開く）
 │   ├── info.js              # ファイルの情報の表示（Rust の media_info の結果を並べる）
 │   ├── info-format.js       # ファイルの情報の日時の書き方・コピー用テキスト
-│   ├── theme.js             # 設定ウィンドウ・ショートカット一覧・ファイルの情報の配色を設定から作る
+│   ├── ffmpeg.html          # FFmpeg 連携ウィンドウ（設定ウィンドウの「機能」から開く）
+│   ├── ffmpeg.js            # FFmpeg 実行ファイルの指定・保存・確認結果の表示
+│   ├── ffmpeg-format.js     # FFmpeg パス正規化・エンコーダ表記・確認結果の整形
+│   ├── theme.js             # 設定ウィンドウ・ショートカット一覧・ファイルの情報・FFmpeg 連携の配色を設定から作る
 │   └── audio-artwork.svg    # アートワークの無い音楽ファイルに出す既定の絵
 ├── src-tauri/
 │   ├── src/
@@ -45,6 +48,7 @@ sView/
 │   │   ├── archive.rs       # zip / cbz 書庫のキャッシュ・一覧・画像取り出し
 │   │   ├── listing.rs       # フォルダ/書庫の一覧作成・ゴミ箱への移動（trash）
 │   │   ├── audio.rs         # 音楽のタグとアートワークの読み取り（lofty）
+│   │   ├── ffmpeg.rs        # FFmpeg 連携ウィンドウの表示と実行ファイルの生存・種別・バージョン・対応機能確認
 │   │   ├── info/            # ファイルの情報（画像の解像度・Exif / 動画のトラック / 音楽の形式とタグ）・情報ウィンドウ
 │   │   ├── watcher.rs       # フォルダの変更監視（notify）
 │   │   ├── window.rs        # ウィンドウの大きさ・位置の保存（window.json）・縦横比維持・ドラッグ制御
@@ -85,6 +89,7 @@ sView/
 - 音楽のタグとアートワークの読み取り（`audio.rs` / `lofty`）
 - ファイルの情報の読み取り（`info/`）。画像の解像度は `imagesize`、Exif は `kamadak-exif`、動画は MP4 の moov（`mkv/mp4.rs` のボックス読み取りを共用）と Matroska のヘッダ（`matroska-demuxer`）、音楽は `lofty`
 - MKV のテキスト字幕（SRT / ASS）の取り出し（`mkv/subtitles.rs`）と、macOS での MKV / AV1 再生のための fragmented MP4 リマックスおよび `rav1d` + VideoToolbox リアルタイム変換（`mkv/remux.rs` / `mkv/fmp4.rs` / `mkv/mp4.rs` / `mkv/av1.rs` / `mkv/vt.rs`）
+- 外部 FFmpeg 実行ファイルの検証（`ffmpeg.rs`）。生存・種別・バージョンおよび利用可能な主要エンコーダ・マルチプレクサの確認
 - 設定（`settings.rs` / `settings.json`）とウィンドウの大きさ・位置（`window.rs` / `window.json`）の保存・縦横比維持
 - 起動時に渡されたファイルの受け取り（`lib.rs`）、OS への関連付け（`assoc.rs` / `platform/`）、ログ（`logging.rs`）
 
@@ -96,8 +101,9 @@ sView/
 | `settings` | `settings.html` | 設定ウィンドウ。閉じても隠すだけ |
 | `shortcuts` | `shortcuts.html` | ショートカット一覧。閉じても隠すだけ |
 | `info` | `info.html` | ファイルの情報。閉じても隠すだけ。出すファイルは Rust 側（`InfoTargetState`）が覚えていて、`info-target` イベントで届く |
+| `ffmpeg` | `ffmpeg.html` | FFmpeg 連携ウィンドウ。閉じても隠すだけ |
 
-どれも `tauri.conf.json` に定義し、起動時に Rust 側（`create_configured_windows`）で作ります。許可する API はウィンドウごとに `capabilities/` の別ファイル（`default.json` / `settings.json` / `shortcuts.json` / `info.json`）で決めています。
+どれも `tauri.conf.json` に定義し、起動時に Rust 側（`create_configured_windows`）で作ります。許可する API はウィンドウごとに `capabilities/` の別ファイル（`default.json` / `settings.json` / `shortcuts.json` / `info.json` / `ffmpeg.json`）で決めています。
 
 ## プラットフォーム別の注意点
 
