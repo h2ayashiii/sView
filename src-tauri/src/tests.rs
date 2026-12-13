@@ -3570,7 +3570,15 @@ fn ffmpeg_stream_open_fallback_seek_and_cancel() {
 #[test]
 fn ffmpeg_args_video_copy_skips_reencode_flags() {
     use crate::ffmpeg_stream::build_ffmpeg_args;
-    let args = build_ffmpeg_args(Path::new("/tmp/movie.mp4"), 10.0, "copy", Some((1, "aac")));
+    let args = build_ffmpeg_args(
+        Path::new("/tmp/movie.mp4"),
+        10.0,
+        Some(1),
+        "copy",
+        Some("aac"),
+        Some(30.0),
+        true,
+    );
     assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
     assert!(args.windows(2).any(|w| w == ["-map", "0:a:1"]));
     assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
@@ -3617,7 +3625,7 @@ Input #0, matroska,webm, from 'sample.mkv':
     assert!((meta.chapters[0].start - 0.0).abs() < 1e-6);
     assert_eq!(meta.chapters[1].title, "本編");
     assert!((meta.chapters[1].start - 90.0).abs() < 1e-6);
-    assert_eq!(meta.chapters[2].title, "");
+    assert_eq!(meta.chapters[2].title, "チャプター 3");
 
     assert_eq!(meta.audio_tracks.len(), 2);
     assert_eq!(meta.audio_tracks[0].name.as_deref(), Some("日本語 5.1ch"));
@@ -3626,13 +3634,13 @@ Input #0, matroska,webm, from 'sample.mkv':
     assert_eq!(meta.audio_tracks[1].language.as_deref(), Some("eng"));
 
     // 画像字幕（hdmv_pgs_subtitle）は除外され、テキスト字幕のみ残る
-    assert_eq!(meta.subtitles.len(), 2);
-    assert_eq!(meta.subtitles[0].index, 0);
-    assert_eq!(meta.subtitles[0].name.as_deref(), Some("日本語字幕"));
-    assert_eq!(meta.subtitles[0].codec, "subrip");
-    assert!(meta.subtitles[0].default);
-    assert_eq!(meta.subtitles[1].index, 2);
-    assert_eq!(meta.subtitles[1].codec, "mov_text");
+    assert_eq!(meta.subtitle_tracks.len(), 2);
+    assert_eq!(meta.subtitle_tracks[0].index, 0);
+    assert_eq!(meta.subtitle_tracks[0].name, "日本語字幕");
+    assert_eq!(meta.subtitle_tracks[0].language, "jpn");
+    assert_eq!(meta.subtitle_tracks[0].codec, "SUBRIP");
+    assert_eq!(meta.subtitle_tracks[1].index, 2);
+    assert_eq!(meta.subtitle_tracks[1].codec, "MOV_TEXT");
 
     assert!(is_text_subtitle_codec("subrip"));
     assert!(is_text_subtitle_codec("ass"));
@@ -3659,7 +3667,7 @@ NOTE コメント行\n\n\
     assert_eq!(cues.len(), 2);
     assert!((cues[0].start - 1.0).abs() < 1e-6);
     assert!((cues[0].end - 3.5).abs() < 1e-6);
-    assert_eq!(cues[0].text, "こんにちは\n2行目");
+    assert_eq!(cues[0].text, "<b>こんにちは</b>\n2行目");
     assert!((cues[1].start - 5.0).abs() < 1e-6);
-    assert_eq!(cues[1].text, "<テスト> & OK");
+    assert_eq!(cues[1].text, "&lt;テスト&gt; &amp; OK");
 }
