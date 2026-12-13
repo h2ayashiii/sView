@@ -1263,12 +1263,12 @@ function selectAudioTrack(n) {
 }
 
 // ---- 字幕 ----
-const { clearSubtitles, loadSubtitles, setFfmpegSubtitleTracks, subtitleMenuItem } =
-  createSubtitleController({
-    video,
-    invoke,
-    isCurrentToken: (token) => token === showToken,
-  });
+const subtitleCtl = createSubtitleController({
+  video,
+  invoke,
+  isCurrentToken: (token) => token === showToken,
+});
+const { clearSubtitles, loadSubtitles, setFfmpegSubtitleTracks, subtitleMenuItem } = subtitleCtl;
 
 // ---- 音楽 ----
 // 再生は動画と同じ #video で行い（映像は出さない）、代わりにアートワークと曲名を出す。

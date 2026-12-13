@@ -315,7 +315,7 @@ describe("MkvPlayer", () => {
     }
   });
 
-  it("canFfmpegAudio が true のときは非対応音声も選択可にし、既定音声が非対応なら onAudioFallback を呼ぶ", async () => {
+  it("canFfmpegAudio 時は非対応音声も選択可にし既定音声が非対応なら救済する", async () => {
     const prevMediaSource = globalThis.MediaSource;
     globalThis.MediaSource = /** @type {any} */ ({
       isTypeSupported: (mime) => mime === 'video/mp4; codecs="avc1.64001F"',

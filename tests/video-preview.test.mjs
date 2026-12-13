@@ -15,7 +15,7 @@ describe("quantizePreviewTime", () => {
 });
 
 describe("createVideoPreview", () => {
-  it("デバウンス後に取得してキャッシュし、cacheOnly 時はキャッシュ済みだけ返す", async () => {
+  it("デバウンス後に取得してキャッシュし cacheOnly 時はキャッシュ済みだけ返す", async () => {
     const calls = [];
     const revoked = [];
     let seq = 0;
