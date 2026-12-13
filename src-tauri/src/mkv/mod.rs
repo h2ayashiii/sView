@@ -14,6 +14,7 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 use tauri::State;
 use tauri::ipc::Response;
 
+use crate::ffmpeg_stream::{FfmpegEncoderCache, FfmpegStream, StreamControl};
 use crate::state::PerWindow;
 #[cfg(test)]
 pub(crate) use av1::*;
@@ -29,13 +30,37 @@ pub(crate) use subtitles::*;
 #[cfg(test)]
 pub(crate) use webm::*;
 
-// ---- 動画ストリーム（MKV リマックス・macOS AV1 変換）のコマンド ----
+// ---- 動画ストリーム（MKV リマックス・macOS AV1 変換・FFmpeg 変換）のコマンド ----
 
-type MkvStreamEntry = (
-    u64,
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
-    std::sync::Arc<Mutex<MkvStream>>,
-);
+pub(crate) enum VideoStream {
+    Remux(Box<MkvStream>),
+    Ffmpeg(Box<FfmpegStream>),
+}
+
+impl VideoStream {
+    fn init_segment(&self) -> Vec<u8> {
+        match self {
+            Self::Remux(s) => s.init_segment(),
+            Self::Ffmpeg(s) => s.init_segment(),
+        }
+    }
+
+    fn seek(&mut self, time: f64) -> std::io::Result<f64> {
+        match self {
+            Self::Remux(s) => s.seek(time),
+            Self::Ffmpeg(s) => s.seek(time),
+        }
+    }
+
+    fn read_fragment(&mut self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Self::Remux(s) => s.read_fragment(),
+            Self::Ffmpeg(s) => s.read_fragment(),
+        }
+    }
+}
+
+type MkvStreamEntry = (u64, StreamControl, std::sync::Arc<Mutex<VideoStream>>);
 
 /// ウィンドウごとに開いている動画ストリーム（1 ウィンドウ 1 本。開き直したら前のものは閉じる）
 pub(crate) struct MkvStreams(pub(crate) PerWindow<Option<MkvStreamEntry>>);
@@ -47,7 +72,7 @@ impl MkvStreams {
         &self,
         label: &str,
         id: u64,
-    ) -> Result<std::sync::Arc<Mutex<MkvStream>>, String> {
+    ) -> Result<std::sync::Arc<Mutex<VideoStream>>, String> {
         self.0
             .with(label, |s| {
                 s.as_ref()
@@ -59,12 +84,14 @@ impl MkvStreams {
     }
 
     pub(crate) fn remove_window(&self, label: &str) {
-        self.0.with(label, |s| {
-            if let Some((_, abort, _)) = s.take() {
-                abort.store(true, AtomicOrdering::Relaxed);
-            }
-        });
+        let old = self
+            .0
+            .with(label, |s| s.take().map(|(_, control, _)| control))
+            .flatten();
         self.0.remove(label);
+        if let Some(control) = old {
+            control.cancel();
+        }
     }
 }
 
@@ -105,13 +132,54 @@ pub(crate) fn mkv_open(
 ) -> Result<MkvOpened, String> {
     let (stream, mut opened) = MkvStream::open_with_options(Path::new(&path), audio, transcode)?;
     opened.id = NEXT_MKV_ID.fetch_add(1, AtomicOrdering::Relaxed);
-    let abort = stream.abort_flag();
-    let entry = (opened.id, abort, std::sync::Arc::new(Mutex::new(stream)));
-    streams.0.with(window.label(), |s| {
-        if let Some((_, old_abort, _)) = s.replace(entry) {
-            old_abort.store(true, AtomicOrdering::Relaxed);
-        }
-    });
+    let control = StreamControl::from_abort(stream.abort_flag());
+    let entry = (
+        opened.id,
+        control,
+        std::sync::Arc::new(Mutex::new(VideoStream::Remux(Box::new(stream)))),
+    );
+    let old = streams
+        .0
+        .with(window.label(), |s| {
+            s.replace(entry).map(|(_, old_control, _)| old_control)
+        })
+        .flatten();
+    if let Some(old_control) = old {
+        old_control.cancel();
+    }
+    Ok(opened)
+}
+
+/// ユーザーが設定した外部 FFmpeg で動画を開き、fMP4 ストリーム変換を始める。
+/// 通常の WebView や既存のリマックス経路で再生できない動画コーデックからのフォールバック専用
+#[tauri::command(async)]
+pub(crate) fn ffmpeg_open(
+    app: tauri::AppHandle,
+    window: tauri::Window,
+    streams: State<MkvStreams>,
+    cache: State<FfmpegEncoderCache>,
+    path: String,
+    audio: Option<i64>,
+) -> Result<MkvOpened, String> {
+    let ffmpeg_path = crate::ffmpeg::configured_ffmpeg_path(&app)
+        .ok_or_else(|| "FFmpeg のパスが設定されていません".to_string())?;
+    let (stream, mut opened) = FfmpegStream::open(&ffmpeg_path, &cache, Path::new(&path), audio)?;
+    opened.id = NEXT_MKV_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    let control = stream.control();
+    let entry = (
+        opened.id,
+        control,
+        std::sync::Arc::new(Mutex::new(VideoStream::Ffmpeg(Box::new(stream)))),
+    );
+    let old = streams
+        .0
+        .with(window.label(), |s| {
+            s.replace(entry).map(|(_, old_control, _)| old_control)
+        })
+        .flatten();
+    if let Some(old_control) = old {
+        old_control.cancel();
+    }
     Ok(opened)
 }
 
@@ -158,26 +226,36 @@ pub(crate) fn mkv_read(
         .map_err(|e| format!("動画を読めません: {e}"))
 }
 
-/// シーク連打時に実行中の mkv_read（AV1 変換ループ）をロック待ちなしで中断させる
+/// シーク連打時に実行中の mkv_read（AV1 変換ループ / FFmpeg 読み取り）をロック待ちなしで中断させる
 #[tauri::command]
 pub(crate) fn mkv_cancel_read(window: tauri::Window, streams: State<MkvStreams>, id: u64) {
-    streams.0.with(window.label(), |s| {
-        if let Some((cur_id, abort, _)) = s.as_ref()
-            && *cur_id == id
-        {
-            abort.store(true, AtomicOrdering::Relaxed);
-        }
-    });
+    let control = streams
+        .0
+        .with(window.label(), |s| {
+            s.as_ref()
+                .filter(|(cur_id, _, _)| *cur_id == id)
+                .map(|(_, control, _)| control.clone())
+        })
+        .flatten();
+    if let Some(control) = control {
+        control.cancel();
+    }
 }
 
-/// 動画ストリームを閉じる（実行中の変換があれば中断してファイルを手放す）
+/// 動画ストリームを閉じる（実行中の変換があれば中断してファイル・子プロセスを手放す）
 #[tauri::command]
 pub(crate) fn mkv_close(window: tauri::Window, streams: State<MkvStreams>, id: u64) {
-    streams.0.with(window.label(), |s| {
-        if s.as_ref().is_some_and(|(i, _, _)| *i == id)
-            && let Some((_, abort, _)) = s.take()
-        {
-            abort.store(true, AtomicOrdering::Relaxed);
-        }
-    });
+    let control = streams
+        .0
+        .with(window.label(), |s| {
+            if s.as_ref().is_some_and(|(i, _, _)| *i == id) {
+                s.take().map(|(_, control, _)| control)
+            } else {
+                None
+            }
+        })
+        .flatten();
+    if let Some(control) = control {
+        control.cancel();
+    }
 }

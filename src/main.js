@@ -723,6 +723,8 @@ async function loadVideo(path, autoplay, token) {
   resetPlaybackRate();
   setVolume(mediaVolume());
   video.muted = mediaMuted();
+  videoFallbackAutoplay = autoplay;
+  ffmpegFallbackPath = null;
   if (usesMkvPlayer(path)) {
     startMkvPlayer(path, { autoplay });
     syncVideoBar();
@@ -748,12 +750,21 @@ async function loadVideo(path, autoplay, token) {
   if (autoplay) playVideo();
 }
 
-// ---- MKV・AV1 ストリーム（macOS） ----
+// ---- MKV・AV1・FFmpeg ストリーム ----
 // macOS の WKWebView は MKV を再生できず、M1 / M2 世代では AV1 も再生できない。
-// Rust 側で fragmented MP4 へ詰め直し（必要なら rav1d + VideoToolbox で変換）して MSE で再生する
+// Rust 側で fragmented MP4 へ詰め直し（必要なら rav1d + VideoToolbox で変換）して MSE で再生する。
+// また、ユーザーが FFmpeg 連携を設定している場合、OS や既存のリマックス経路で再生できない
+// 動画コーデックは FFmpeg によるリアルタイム変換へフォールバックする
 let mkvPlayer = null;
-// MKV の音声の知らせ・エラーを出しておく長さ（文が長いので、ふつうの案内より長く出す）
+let videoFallbackAutoplay = false;
+/** @type {string | null} */
+let ffmpegFallbackPath = null;
+// MKV / FFmpeg の知らせ・エラーを出しておく長さ（文が長いので、ふつうの案内より長く出す）
 const MKV_NOTICE_MS = 4000;
+
+function hasFfmpegConfigured() {
+  return typeof settings.ffmpegPath === "string" && settings.ffmpegPath.trim().length > 0;
+}
 
 function usesMkvPlayer(path) {
   return IS_MAC && extOf(path) === "mkv";
@@ -761,16 +772,41 @@ function usesMkvPlayer(path) {
 
 /**
  * @param {string} path
- * @param {{ autoplay?: boolean, audio?: number, startTime?: number, playbackRate?: number }} [options]
+ * @param {{
+ *   autoplay?: boolean,
+ *   audio?: number,
+ *   startTime?: number,
+ *   playbackRate?: number,
+ *   useFfmpeg?: boolean,
+ * }} [options]
  */
-function startMkvPlayer(path, { autoplay = false, audio, startTime, playbackRate } = {}) {
+function startMkvPlayer(
+  path,
+  { autoplay = false, audio, startTime, playbackRate, useFfmpeg = false } = {}
+) {
   const player = new MkvPlayer(video, path, {
     audio,
     startTime,
     playbackRate,
+    useFfmpeg,
     play: autoplay ? playVideo : null,
     onError: (e) => {
       if (mkvPlayer !== player) return;
+      // 通常の MKV リマックス等で開けなかった動画は、FFmpeg が設定されていれば 1 回だけフォールバックする
+      if (
+        !useFfmpeg &&
+        showingVideo &&
+        hasFfmpegConfigured() &&
+        ffmpegFallbackPath !== path &&
+        MkvPlayer.isSupported()
+      ) {
+        ffmpegFallbackPath = path;
+        player.destroy();
+        mkvPlayer = null;
+        startMkvPlayer(path, { autoplay, audio, startTime, playbackRate, useFfmpeg: true });
+        showToast("FFmpeg で変換しながら再生しています", "notice", MKV_NOTICE_MS);
+        return;
+      }
       showError(`${e?.message ?? e}: ${baseName(path)}`);
     },
     onNotice: (message) => {
@@ -781,7 +817,7 @@ function startMkvPlayer(path, { autoplay = false, audio, startTime, playbackRate
   player.start();
 }
 
-// MKV の音声を選び直す。音声は 1 本だけ詰め直しているので、今の位置から開き直す
+// MKV / FFmpeg の音声を選び直す。音声は 1 本だけ流しているので、今の位置から開き直す
 function switchMkvAudio(n) {
   const old = mkvPlayer;
   const track = old?.audioTracks[n];
@@ -789,8 +825,9 @@ function switchMkvAudio(n) {
   const startTime = video.currentTime;
   const autoplay = !video.paused && !video.ended;
   const playbackRate = video.playbackRate;
+  const useFfmpeg = !!old.options.useFfmpeg;
   old.destroy();
-  startMkvPlayer(old.path, { autoplay, audio: n, startTime, playbackRate });
+  startMkvPlayer(old.path, { autoplay, audio: n, startTime, playbackRate, useFfmpeg });
 }
 
 // 設定「動画が終わったら」「曲が終わったら」（"next" / "repeat" / "stop"）
@@ -807,6 +844,7 @@ function mediaLoop() {
 // （Windows では再生中のファイルをゴミ箱へ送れないことがあるため）
 function unloadVideo() {
   clearSubtitles();
+  ffmpegFallbackPath = null;
   if (mkvPlayer) {
     mkvPlayer.destroy();
     mkvPlayer = null;
@@ -1042,10 +1080,34 @@ for (const type of [
 
 video.addEventListener("error", () => {
   if (!showingMedia || !video.getAttribute("src")) return;
-  const name = baseName(images[index] ?? "");
+  const path = images[index] ?? "";
+  const name = baseName(path);
   const kind = showingAudio ? "音楽ファイル" : "動画";
   // 3: デコードできない / 4: 形式に対応していない。どちらも OS 側の再生機能の問題
   const code = video.error?.code;
+  if (
+    (code === 3 || code === 4) &&
+    showingVideo &&
+    !mkvPlayer &&
+    path &&
+    ffmpegFallbackPath !== path &&
+    hasFfmpegConfigured() &&
+    MkvPlayer.isSupported()
+  ) {
+    ffmpegFallbackPath = path;
+    const playbackRate = video.playbackRate;
+    // 元ファイルのハンドルを手放してから MSE 再生へ切り替える
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    startMkvPlayer(path, {
+      autoplay: videoFallbackAutoplay,
+      playbackRate,
+      useFfmpeg: true,
+    });
+    showToast("FFmpeg で変換しながら再生しています", "notice", MKV_NOTICE_MS);
+    return;
+  }
   showError(
     code === 3 || code === 4
       ? `この${kind}は再生できません（OS が対応していない形式です）: ${name}`

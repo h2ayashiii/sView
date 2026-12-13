@@ -259,4 +259,59 @@ describe("MkvPlayer", () => {
       delete globalThis.window;
     }
   });
+
+  it("useFfmpeg: true のときは mkv_open ではなく ffmpeg_open を呼んで開く", async () => {
+    const calls = [];
+    const prevMediaSource = globalThis.MediaSource;
+    globalThis.MediaSource = /** @type {any} */ ({
+      isTypeSupported: () => true,
+    });
+    globalThis.window = /** @type {any} */ ({
+      __TAURI__: {
+        core: {
+          invoke(cmd, args) {
+            calls.push([cmd, args]);
+            if (cmd === "ffmpeg_open") {
+              return Promise.resolve({
+                id: 9,
+                videoCodec: "avc1.4D401F",
+                audioCodec: "mp4a.40.2",
+                separateAudio: false,
+                duration: 120,
+                audioTracks: [
+                  {
+                    name: "日本語",
+                    language: "jpn",
+                    codec: "AC3",
+                    codecString: "mp4a.40.2",
+                    default: true,
+                  },
+                ],
+                audio: 0,
+                transcoded: true,
+                canTranscode: false,
+              });
+            }
+            return Promise.resolve();
+          },
+        },
+      },
+    });
+    try {
+      const player = new MkvPlayer({}, "/tmp/sample.mkv", { useFfmpeg: true });
+      await player.open(null);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0][0], "ffmpeg_open");
+      assert.deepEqual(calls[0][1], { path: "/tmp/sample.mkv", audio: null });
+      assert.equal(player.id, 9);
+      assert.equal(player.info.transcoded, true);
+      assert.equal(player.aheadSeconds(), 6);
+      assert.equal(player.audioTracks.length, 1);
+      assert.equal(player.audioTracks[0].disabled, false);
+    } finally {
+      delete globalThis.window;
+      if (prevMediaSource === undefined) delete globalThis.MediaSource;
+      else globalThis.MediaSource = prevMediaSource;
+    }
+  });
 });

@@ -130,18 +130,25 @@ export class MkvPlayer {
   // Rust 側で動画を開き、WebView が再生できる組み合わせ（映像・音声）を決める
   async open(audio) {
     const { invoke } = window.__TAURI__.core;
-    let info = await invoke("mkv_open", { path: this.path, audio: audio ?? null, transcode: null });
+    const useFfmpeg = !!this.options.useFfmpeg;
+    let info = useFfmpeg
+      ? await invoke("ffmpeg_open", { path: this.path, audio: audio ?? null })
+      : await invoke("mkv_open", { path: this.path, audio: audio ?? null, transcode: null });
     if (this.closed) return this.close(info.id);
     if (!MediaSource.isTypeSupported(MkvPlayer.mime(info.videoCodec, null))) {
       // M3 以降でも WebView が再生できない AV1 プロファイルなら変換モードへフォールバックする
-      if (info.canTranscode) {
+      if (!useFfmpeg && info.canTranscode) {
         this.close(info.id);
         info = await invoke("mkv_open", { path: this.path, audio: audio ?? null, transcode: true });
         if (this.closed) return this.close(info.id);
       }
       if (!MediaSource.isTypeSupported(MkvPlayer.mime(info.videoCodec, null))) {
         this.close(info.id);
-        throw new Error(`この ${this.mediaLabel()} の映像は、この Mac では再生できません`);
+        throw new Error(
+          useFfmpeg
+            ? "FFmpeg で変換した映像をこの環境では再生できません"
+            : `この ${this.mediaLabel()} の映像は、この Mac では再生できません`
+        );
       }
     }
     const audioMime = info.audioCodec
@@ -155,13 +162,15 @@ export class MkvPlayer {
       const alt = info.audioTracks.findIndex((t) => this.audioPlayable(t));
       const transcode = info.transcoded ? true : null;
       this.close(info.id);
-      info = await invoke("mkv_open", { path: this.path, audio: alt, transcode });
+      info = useFfmpeg
+        ? await invoke("ffmpeg_open", { path: this.path, audio: alt })
+        : await invoke("mkv_open", { path: this.path, audio: alt, transcode });
       if (this.closed) return this.close(info.id);
     }
     this.id = info.id;
     this.info = info;
     // 初めて開くとき（音声を選び直したときは除く）だけ、既定の音声を鳴らせないことを知らせる
-    if (audio == null) this.noticeAudio();
+    if (audio == null && !useFfmpeg) this.noticeAudio();
   }
 
   noticeAudio() {

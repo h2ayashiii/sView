@@ -2,6 +2,7 @@ mod archive;
 mod assoc;
 mod audio;
 mod ffmpeg;
+mod ffmpeg_stream;
 mod info;
 mod listing;
 mod logging;
@@ -390,6 +391,7 @@ pub fn run() {
         .manage(AspectLock::new())
         .manage(FolderWatcher::new())
         .manage(MkvStreams(PerWindow::new()))
+        .manage(ffmpeg_stream::FfmpegEncoderCache::new())
         .manage(info::InfoTargetState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             window::set_window_kind,
@@ -420,6 +422,7 @@ pub fn run() {
             mkv::subtitles::video_subtitles,
             mkv::video_needs_stream,
             mkv::mkv_open,
+            mkv::ffmpeg_open,
             mkv::mkv_init,
             mkv::mkv_seek,
             mkv::mkv_read,

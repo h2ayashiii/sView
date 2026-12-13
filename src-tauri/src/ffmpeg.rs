@@ -75,11 +75,11 @@ pub(crate) enum RunError {
     Timeout,
 }
 
-struct CommandOutput {
-    status_code: Option<i32>,
-    success: bool,
-    stdout: String,
-    stderr: String,
+pub(crate) struct CommandOutput {
+    pub(crate) status_code: Option<i32>,
+    pub(crate) success: bool,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
 /// 入力されたパスの前後空白および両端の引用符（エクスプローラーの「パスのコピー」等）を取り除く
@@ -96,7 +96,6 @@ pub(crate) fn normalize_input_path(raw: &str) -> String {
 }
 
 /// 設定に保存されている FFmpeg の実行ファイルパス（未設定・空なら None）
-#[allow(dead_code)]
 pub(crate) fn configured_ffmpeg_path(app: &AppHandle) -> Option<PathBuf> {
     let raw = crate::settings::settings_value(app, "ffmpegPath")?;
     let normalized = normalize_input_path(&raw);
@@ -219,7 +218,7 @@ fn read_capped<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
 }
 
 /// シェルを経由せず外部コマンドを直接起動し、タイムアウト付きで出力を集める
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     path: &Path,
     args: &[&str],
     timeout: Duration,

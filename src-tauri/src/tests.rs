@@ -3248,3 +3248,323 @@ fn ffmpeg_check_path_runs_script_and_enforces_timeout() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ffmpeg_parse_duration_and_probe_output() {
+    use crate::ffmpeg_stream::{parse_ffmpeg_duration, parse_probe_output};
+
+    assert!((parse_ffmpeg_duration("01:02:03.50, start: 0.000000").unwrap() - 3723.5).abs() < 1e-6);
+    assert_eq!(parse_ffmpeg_duration("N/A, bitrate: N/A"), None);
+    assert_eq!(parse_ffmpeg_duration("00:00:00.00"), None);
+
+    let stderr = "\
+Input #0, matroska,webm, from 'sample.mkv':
+  Duration: 00:02:15.40, start: 0.000000, bitrate: 4200 kb/s
+  Stream #0:0: Video: mjpeg, yuvj444p, 600x600, 90k tbn (attached pic)
+  Stream #0:1(eng): Video: mpeg4 (Simple Profile), yuv420p, 853x480 [SAR 1:1 DAR 853:480], 23.98 fps, 23.98 tbr, 1k tbn
+  Stream #0:2(jpn): Audio: ac3, 48000 Hz, 5.1(side), fltp, 384 kb/s (default)
+    Metadata:
+      title           : 日本語 5.1ch
+  Stream #0:3(und): Audio: dts (DTS), 48000 Hz, stereo, fltp
+";
+    let probed = parse_probe_output(stderr);
+    assert!((probed.duration.unwrap() - 135.4).abs() < 1e-6);
+    assert!(probed.has_video);
+    assert!(probed.video_odd_size);
+    assert!((probed.video_fps.unwrap() - 23.98).abs() < 1e-3);
+    assert_eq!(probed.audio_tracks.len(), 2);
+    assert_eq!(probed.audio_tracks[0].language.as_deref(), Some("jpn"));
+    assert_eq!(probed.audio_tracks[0].codec, "AC3");
+    assert_eq!(probed.audio_tracks[0].name.as_deref(), Some("日本語 5.1ch"));
+    assert!(probed.audio_tracks[0].default);
+    assert_eq!(
+        probed.audio_tracks[0].codec_string.as_deref(),
+        Some("mp4a.40.2")
+    );
+    assert_eq!(probed.audio_tracks[1].language, None);
+    assert_eq!(probed.audio_tracks[1].codec, "DTS");
+    assert!(!probed.audio_tracks[1].default);
+}
+
+#[test]
+fn ffmpeg_build_args_respects_seek_audio_and_odd_size() {
+    use crate::ffmpeg_stream::build_ffmpeg_args;
+
+    let args = build_ffmpeg_args(
+        Path::new("/tmp/video.mkv"),
+        12.5,
+        Some(1),
+        "libx264",
+        Some("aac"),
+        Some(120.0),
+        true,
+    );
+    let ss_pos = args.iter().position(|a| a == "-ss").unwrap();
+    let i_pos = args.iter().position(|a| a == "-i").unwrap();
+    assert!(ss_pos < i_pos, "-ss は高速シークのため -i より前に置く");
+    assert_eq!(args[ss_pos + 1], "12.500");
+    assert!(args.windows(2).any(|w| w == ["-map", "0:a:1"]));
+    assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"])
+    );
+    assert!(args.windows(2).any(|w| w == ["-g", "60"]));
+    assert_eq!(args.last().map(String::as_str), Some("pipe:1"));
+
+    // 偶数サイズ・シークなし・音声なし
+    let args2 = build_ffmpeg_args(
+        Path::new("/tmp/video.mp4"),
+        0.0,
+        None,
+        "h264_videotoolbox",
+        None,
+        None,
+        false,
+    );
+    assert!(!args2.iter().any(|a| a == "-ss"));
+    assert!(!args2.iter().any(|a| a == "-vf"));
+    assert!(args2.iter().any(|a| a == "-an"));
+    assert!(args2.windows(2).any(|w| w == ["-g", "30"]));
+}
+
+#[test]
+fn ffmpeg_mp4_box_read_moov_parse_and_tfdt_shift() {
+    use crate::ffmpeg_stream::{parse_moov_info, read_mp4_box, shift_moof_tfdt};
+    use crate::mkv::{mp4_box, mp4_full_box};
+
+    // 最小の moov（track 1: avc1 + avcC (64 00 1F), timescale 90000 / track 2: mp4a, timescale 48000）
+    let mut tkhd1 = vec![0u8; 20];
+    tkhd1[8..12].copy_from_slice(&1u32.to_be_bytes());
+    let tkhd1_box = mp4_full_box(b"tkhd", 0, 3, &tkhd1);
+    let mut mdhd1 = vec![0u8; 20];
+    mdhd1[8..12].copy_from_slice(&90_000u32.to_be_bytes());
+    let mdhd1_box = mp4_full_box(b"mdhd", 0, 0, &mdhd1);
+    let mut avc1_body = vec![0u8; 78];
+    avc1_body.extend(mp4_box(b"avcC", &[1, 0x64, 0x00, 0x1F, 0xFF]));
+    let mut stsd1_body = 1u32.to_be_bytes().to_vec();
+    stsd1_body.extend(mp4_box(b"avc1", &avc1_body));
+    let stsd1 = mp4_full_box(b"stsd", 0, 0, &stsd1_body);
+    let mdia1 = mp4_box(
+        b"mdia",
+        &[mdhd1_box, mp4_box(b"minf", &mp4_box(b"stbl", &stsd1))].concat(),
+    );
+    let trak1 = mp4_box(b"trak", &[tkhd1_box, mdia1].concat());
+
+    let mut tkhd2 = vec![0u8; 20];
+    tkhd2[8..12].copy_from_slice(&2u32.to_be_bytes());
+    let tkhd2_box = mp4_full_box(b"tkhd", 0, 3, &tkhd2);
+    let mut mdhd2 = vec![0u8; 20];
+    mdhd2[8..12].copy_from_slice(&48_000u32.to_be_bytes());
+    let mdhd2_box = mp4_full_box(b"mdhd", 0, 0, &mdhd2);
+    let mut stsd2_body = 1u32.to_be_bytes().to_vec();
+    stsd2_body.extend(mp4_box(b"mp4a", &[0u8; 28]));
+    let stsd2 = mp4_full_box(b"stsd", 0, 0, &stsd2_body);
+    let mdia2 = mp4_box(
+        b"mdia",
+        &[mdhd2_box, mp4_box(b"minf", &mp4_box(b"stbl", &stsd2))].concat(),
+    );
+    let trak2 = mp4_box(b"trak", &[tkhd2_box, mdia2].concat());
+
+    let ftyp = mp4_box(b"ftyp", b"iso5\x00\x00\x02\x00iso5mp41");
+    let moov = mp4_box(b"moov", &[trak1, trak2].concat());
+
+    // moof（track 1: tfdt v1 = 1000 / track 2: tfdt v0 = 500）
+    let traf1 = mp4_box(
+        b"traf",
+        &[
+            mp4_full_box(b"tfhd", 0, 0, &1u32.to_be_bytes()),
+            mp4_full_box(b"tfdt", 1, 0, &1_000u64.to_be_bytes()),
+        ]
+        .concat(),
+    );
+    let traf2 = mp4_box(
+        b"traf",
+        &[
+            mp4_full_box(b"tfhd", 0, 0, &2u32.to_be_bytes()),
+            mp4_full_box(b"tfdt", 0, 0, &500u32.to_be_bytes()),
+        ]
+        .concat(),
+    );
+    let moof = mp4_box(b"moof", &[traf1, traf2].concat());
+    let mdat = mp4_box(b"mdat", &[1, 2, 3, 4]);
+
+    let stream_bytes = [ftyp.clone(), moov.clone(), moof.clone(), mdat.clone()].concat();
+    let mut cursor = std::io::Cursor::new(stream_bytes);
+    assert_eq!(read_mp4_box(&mut cursor).unwrap(), Some((*b"ftyp", ftyp)));
+    let (k_moov, b_moov) = read_mp4_box(&mut cursor).unwrap().unwrap();
+    assert_eq!(&k_moov, b"moov");
+    let info = parse_moov_info(&b_moov);
+    assert_eq!(info.video_codec, "avc1.64001F");
+    assert!(info.has_audio);
+    assert_eq!(info.timescales, vec![(1, 90_000), (2, 48_000)]);
+
+    let (k_moof, mut b_moof) = read_mp4_box(&mut cursor).unwrap().unwrap();
+    assert_eq!(&k_moof, b"moof");
+    let orig_len = b_moof.len();
+    shift_moof_tfdt(&mut b_moof, &info.timescales, 10.0);
+    assert_eq!(b_moof.len(), orig_len);
+
+    // track 1 (v1): 1000 + 10 * 90000 = 901000
+    // track 2 (v0): 500 + 10 * 48000 = 480500
+    let mut found_v1 = false;
+    let mut found_v0 = false;
+    let mut pos = 8;
+    while pos + 8 <= b_moof.len() {
+        let size = u32::from_be_bytes(b_moof[pos..pos + 4].try_into().unwrap()) as usize;
+        if &b_moof[pos + 4..pos + 8] == b"traf" {
+            let traf = &b_moof[pos + 8..pos + size];
+            let mut tpos = 0;
+            while tpos + 8 <= traf.len() {
+                let tsize = u32::from_be_bytes(traf[tpos..tpos + 4].try_into().unwrap()) as usize;
+                if &traf[tpos + 4..tpos + 8] == b"tfdt" {
+                    if traf[tpos + 8] == 1 {
+                        let v = u64::from_be_bytes(traf[tpos + 12..tpos + 20].try_into().unwrap());
+                        assert_eq!(v, 901_000);
+                        found_v1 = true;
+                    } else {
+                        let v = u32::from_be_bytes(traf[tpos + 12..tpos + 16].try_into().unwrap());
+                        assert_eq!(v, 480_500);
+                        found_v0 = true;
+                    }
+                }
+                tpos += tsize;
+            }
+        }
+        pos += size;
+    }
+    assert!(found_v1 && found_v0);
+
+    assert_eq!(read_mp4_box(&mut cursor).unwrap(), Some((*b"mdat", mdat)));
+    assert_eq!(read_mp4_box(&mut cursor).unwrap(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn ffmpeg_stream_open_fallback_seek_and_cancel() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::ffmpeg_stream::{FfmpegEncoderCache, FfmpegStream};
+    use crate::mkv::{mp4_box, mp4_full_box};
+
+    let dir = test_dir("ffmpeg_stream_e2e");
+
+    // 最小の fMP4 ペイロードをファイルに書き、偽 ffmpeg がそれを stdout に流すようにする
+    let mut tkhd = vec![0u8; 20];
+    tkhd[8..12].copy_from_slice(&1u32.to_be_bytes());
+    let mut mdhd = vec![0u8; 20];
+    mdhd[8..12].copy_from_slice(&90_000u32.to_be_bytes());
+    let mut avc1_body = vec![0u8; 78];
+    avc1_body.extend(mp4_box(b"avcC", &[1, 0x4D, 0x40, 0x1F, 0xFF]));
+    let mut stsd_body = 1u32.to_be_bytes().to_vec();
+    stsd_body.extend(mp4_box(b"avc1", &avc1_body));
+    let mdia = mp4_box(
+        b"mdia",
+        &[
+            mp4_full_box(b"mdhd", 0, 0, &mdhd),
+            mp4_box(
+                b"minf",
+                &mp4_box(b"stbl", &mp4_full_box(b"stsd", 0, 0, &stsd_body)),
+            ),
+        ]
+        .concat(),
+    );
+    let trak = mp4_box(
+        b"trak",
+        &[mp4_full_box(b"tkhd", 0, 3, &tkhd), mdia].concat(),
+    );
+    let ftyp = mp4_box(b"ftyp", b"iso5\x00\x00\x02\x00iso5mp41");
+    let moov = mp4_box(b"moov", &trak);
+    let traf = mp4_box(
+        b"traf",
+        &[
+            mp4_full_box(b"tfhd", 0, 0, &1u32.to_be_bytes()),
+            mp4_full_box(b"tfdt", 1, 0, &0u64.to_be_bytes()),
+        ]
+        .concat(),
+    );
+    let moof = mp4_box(b"moof", &traf);
+    let mdat = mp4_box(b"mdat", &[0xAA, 0xBB, 0xCC, 0xDD]);
+    let fmp4_bin = dir.join("out.fmp4");
+    fs::write(
+        &fmp4_bin,
+        [&ftyp[..], &moov[..], &moof[..], &mdat[..]].concat(),
+    )
+    .unwrap();
+
+    // 1 つ目のエンコーダ（libx264）を意図的に失敗させ、2 つ目（libopenh264）へフォールバックさせる偽 ffmpeg
+    let fake_ffmpeg = dir.join("ffmpeg");
+    let script = format!(
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+           *-muxers*)\n\
+             printf 'File formats:\\n --\\n  E mp4 MP4\\n'\n\
+             exit 0\n\
+             ;;\n\
+           *-encoders*)\n\
+             printf 'Encoders:\\n ------\\n V....D libx264 x264\\n V....D libopenh264 openh264\\n A....D aac AAC\\n'\n\
+             exit 0\n\
+             ;;\n\
+           *-f\\ mp4*)\n\
+             case \"$*\" in\n\
+               *libx264*)\n\
+                 echo 'simulated encoder failure' >&2\n\
+                 exit 1\n\
+                 ;;\n\
+             esac\n\
+             cat '{}'\n\
+             exit 0\n\
+             ;;\n\
+           *-i*)\n\
+             printf 'Input #0, matroska:\\n  Duration: 00:01:00.00, start: 0.000000\\n  Stream #0:0: Video: mpeg4, yuv420p, 1280x720, 30 fps\\n' >&2\n\
+             exit 1\n\
+             ;;\n\
+         esac\n",
+        fmp4_bin.display()
+    );
+    fs::write(&fake_ffmpeg, script).unwrap();
+    fs::set_permissions(&fake_ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dummy_video = dir.join("sample.mkv");
+    fs::write(&dummy_video, b"dummy").unwrap();
+
+    let cache = FfmpegEncoderCache::new();
+    let (mut stream, opened) = FfmpegStream::open(&fake_ffmpeg, &cache, &dummy_video, None)
+        .expect("フォールバックで開けるはず");
+    assert_eq!(opened.video_codec, "avc1.4D401F");
+    assert_eq!(opened.audio_codec, None);
+    assert!(opened.transcoded);
+    assert!((opened.duration.unwrap() - 60.0).abs() < 1e-6);
+
+    // 動作したエンコーダ（libopenh264）がキャッシュに記憶されていること
+    let cached_enc = cache
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|c| c.working_video_encoder.clone());
+    assert_eq!(cached_enc.as_deref(), Some("libopenh264"));
+
+    // init と最初の断片・EOF が読めること
+    assert!(!stream.init_segment().is_empty());
+    let frag1 = stream.read_fragment().unwrap();
+    assert_eq!(frag1.len(), moof.len() + mdat.len());
+    assert!(stream.read_fragment().unwrap().is_empty());
+
+    // シーク後に tfdt がシフトされた断片が読めること
+    let seeked = stream.seek(5.0).unwrap();
+    assert!((seeked - 5.0).abs() < 1e-6);
+    let frag2 = stream.read_fragment().unwrap();
+    assert_eq!(frag2.len(), moof.len() + mdat.len());
+    // moof の先頭から tfdt v1（offset 8+8+16+12 = 44..52）が 5 * 90000 = 450000 になっていること
+    let tfdt_pos = frag2.windows(4).position(|w| w == b"tfdt").unwrap();
+    let shifted = u64::from_be_bytes(frag2[tfdt_pos + 8..tfdt_pos + 16].try_into().unwrap());
+    assert_eq!(shifted, 450_000);
+
+    // cancel 後は空を返すこと
+    stream.control().cancel();
+    assert!(stream.read_fragment().unwrap().is_empty());
+
+    drop(stream);
+    let _ = fs::remove_dir_all(&dir);
+}

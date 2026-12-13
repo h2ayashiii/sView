@@ -252,6 +252,10 @@ export interface TauriCommandMap {
     args: { path: string; audio: number | null; transcode?: boolean | null };
     result: MkvOpened;
   };
+  ffmpeg_open: {
+    args: { path: string; audio: number | null };
+    result: MkvOpened;
+  };
   mkv_init: {
     args: { id: number };
     result: RawBytes;
