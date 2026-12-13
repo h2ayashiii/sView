@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
-use tauri::State;
 use tauri::ipc::Response;
+use tauri::{Manager, State};
 
 use crate::ffmpeg_stream::{FfmpegEncoderCache, FfmpegStream, StreamControl};
 use crate::state::PerWindow;
@@ -156,13 +156,13 @@ pub(crate) fn mkv_open(
 pub(crate) fn ffmpeg_open(
     app: tauri::AppHandle,
     window: tauri::Window,
-    streams: State<MkvStreams>,
-    cache: State<FfmpegEncoderCache>,
     path: String,
     audio: Option<i64>,
 ) -> Result<MkvOpened, String> {
     let ffmpeg_path = crate::ffmpeg::configured_ffmpeg_path(&app)
         .ok_or_else(|| "FFmpeg のパスが設定されていません".to_string())?;
+    let streams = app.state::<MkvStreams>();
+    let cache = app.state::<FfmpegEncoderCache>();
     let (stream, mut opened) = FfmpegStream::open(&ffmpeg_path, &cache, Path::new(&path), audio)?;
     opened.id = NEXT_MKV_ID.fetch_add(1, AtomicOrdering::Relaxed);
     let control = stream.control();
@@ -248,11 +248,8 @@ pub(crate) fn mkv_close(window: tauri::Window, streams: State<MkvStreams>, id: u
     let control = streams
         .0
         .with(window.label(), |s| {
-            if s.as_ref().is_some_and(|(i, _, _)| *i == id) {
-                s.take().map(|(_, control, _)| control)
-            } else {
-                None
-            }
+            s.take_if(|(i, _, _)| *i == id)
+                .map(|(_, control, _)| control)
         })
         .flatten();
     if let Some(control) = control {

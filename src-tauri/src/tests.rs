@@ -3331,7 +3331,6 @@ fn ffmpeg_build_args_respects_seek_audio_and_odd_size() {
 #[test]
 fn ffmpeg_mp4_box_read_moov_parse_and_tfdt_shift() {
     use crate::ffmpeg_stream::{parse_moov_info, read_mp4_box, shift_moof_tfdt};
-    use crate::mkv::{mp4_box, mp4_full_box};
 
     // 最小の moov（track 1: avc1 + avcC (64 00 1F), timescale 90000 / track 2: mp4a, timescale 48000）
     let mut tkhd1 = vec![0u8; 20];
@@ -3445,7 +3444,6 @@ fn ffmpeg_stream_open_fallback_seek_and_cancel() {
     use std::os::unix::fs::PermissionsExt;
 
     use crate::ffmpeg_stream::{FfmpegEncoderCache, FfmpegStream};
-    use crate::mkv::{mp4_box, mp4_full_box};
 
     let dir = test_dir("ffmpeg_stream_e2e");
 

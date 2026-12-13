@@ -228,7 +228,7 @@ fn parse_odd_dimensions(details: &str) -> bool {
             && wi > 0
             && hi > 0
         {
-            return (wi % 2 == 1) || (hi % 2 == 1);
+            return (wi & 1 == 1) || (hi & 1 == 1);
         }
     }
     false
@@ -854,13 +854,12 @@ impl FfmpegStream {
             match stream.start_and_verify() {
                 Ok(moov_info) => {
                     cache.remember_working_video_encoder(ffmpeg_path, &encoder);
+                    let audio_label = selected_audio
+                        .map(|i| i.to_string())
+                        .unwrap_or_else(|| "none".to_string());
+                    let file_display = input_path.display();
                     log::info!(
-                        "FFmpeg 再生を開始: encoder={} audio={} file={}",
-                        encoder,
-                        selected_audio
-                            .map(|i| i.to_string())
-                            .unwrap_or_else(|| "none".into()),
-                        input_path.display()
+                        "FFmpeg 再生を開始: encoder={encoder} audio={audio_label} file={file_display}"
                     );
                     let opened = MkvOpened {
                         id: 0,
