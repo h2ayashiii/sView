@@ -242,8 +242,7 @@ fn parse_video_fps(details: &str) -> Option<f64> {
             if let Some(num) = trimmed.strip_suffix(suffix)
                 && let Ok(v) = num.trim().parse::<f64>()
                 && v.is_finite()
-                && v >= 1.0
-                && v <= 240.0
+                && (1.0..=240.0).contains(&v)
             {
                 return Some(v);
             }
@@ -456,9 +455,8 @@ pub(crate) fn build_ffmpeg_args(
 /// ストリームから MP4 トップレベルボックスを 1 つ丸ごと（ヘッダ含む）読み取る。EOF なら Ok(None)
 pub(crate) fn read_mp4_box<R: Read>(r: &mut R) -> io::Result<Option<([u8; 4], Vec<u8>)>> {
     let mut header = [0u8; 8];
-    match read_exact_or_eof(r, &mut header)? {
-        false => return Ok(None),
-        true => {}
+    if !read_exact_or_eof(r, &mut header)? {
+        return Ok(None);
     }
     let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
     let kind = [header[4], header[5], header[6], header[7]];
@@ -467,7 +465,7 @@ pub(crate) fn read_mp4_box<R: Read>(r: &mut R) -> io::Result<Option<([u8; 4], Ve
         let mut ext = [0u8; 8];
         r.read_exact(&mut ext)?;
         let size64 = u64::from_be_bytes(ext);
-        if size64 < 16 || size64 > MAX_MP4_BOX_BYTES as u64 {
+        if !(16..=MAX_MP4_BOX_BYTES as u64).contains(&size64) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "MP4 ボックスのサイズが不正です",
@@ -475,7 +473,7 @@ pub(crate) fn read_mp4_box<R: Read>(r: &mut R) -> io::Result<Option<([u8; 4], Ve
         }
         (size64 as usize, 16usize, Some(ext))
     } else {
-        if size32 < 8 || size32 as usize > MAX_MP4_BOX_BYTES {
+        if !(8..=MAX_MP4_BOX_BYTES).contains(&(size32 as usize)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "MP4 ボックスのサイズが不正です",
@@ -814,8 +812,11 @@ impl FfmpegStream {
         }
 
         let probed = probe_media(ffmpeg_path, input_path)?;
-        let selected_audio =
-            select_audio_track(&probed.audio_tracks, audio, &profile.audio_encoder);
+        let selected_audio = select_audio_track(
+            &probed.audio_tracks,
+            audio,
+            profile.audio_encoder.as_deref(),
+        );
 
         // キャッシュ済みの動作確認エンコーダを先頭にし、残りの候補へ順にフォールバックする
         let mut candidates = Vec::new();
@@ -907,7 +908,7 @@ impl FfmpegStream {
         // 最初の 1 断片を読んで HW エンコーダの初期化失敗を確実に検出する
         let first = self
             .read_next_fragment_raw()
-            .map_err(|e| self.with_stderr(e))?;
+            .map_err(|e| self.with_stderr(e.to_string()))?;
         if first.is_empty() {
             return Err(self.with_stderr("映像データが出力されませんでした".to_string()));
         }
@@ -1009,12 +1010,14 @@ impl FfmpegStream {
 
         let mut init = Vec::new();
         loop {
-            let reader = self
-                .reader
-                .as_mut()
-                .ok_or_else(|| "FFmpeg の出力ストリームが閉じられました".to_string())?;
-            let Some((kind, box_bytes)) =
-                read_mp4_box(reader).map_err(|e| self.with_stderr(e.to_string()))?
+            let read_res = {
+                let reader = self
+                    .reader
+                    .as_mut()
+                    .ok_or_else(|| "FFmpeg の出力ストリームが閉じられました".to_string())?;
+                read_mp4_box(reader)
+            };
+            let Some((kind, box_bytes)) = read_res.map_err(|e| self.with_stderr(e.to_string()))?
             else {
                 return Err(self.with_stderr("FFmpeg がヘッダを出力せずに終了しました".to_string()));
             };
@@ -1101,7 +1104,7 @@ impl Drop for FfmpegStream {
 fn select_audio_track(
     tracks: &[RemuxAudioTrack],
     requested: Option<i64>,
-    audio_encoder: &Option<String>,
+    audio_encoder: Option<&str>,
 ) -> Option<usize> {
     if tracks.is_empty() || audio_encoder.is_none() {
         return None;
