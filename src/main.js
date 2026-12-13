@@ -31,12 +31,7 @@ import {
 } from "./viewer/playback.js";
 import { createSeekPreview, previewEntries } from "./viewer/seek-preview.js";
 import { createSubtitleController } from "./viewer/subtitles.js";
-import {
-  positionBarTip,
-  RANGE_THUMB_PX,
-  rangeRatioAt,
-  syncRangeFill,
-} from "./viewer/tooltips.js";
+import { positionBarTip, RANGE_THUMB_PX, rangeRatioAt, syncRangeFill } from "./viewer/tooltips.js";
 import { createVideoPreview } from "./viewer/video-preview.js";
 import { createWheelController, WHEEL_SEEK_S } from "./viewer/wheel.js";
 
