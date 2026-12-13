@@ -791,10 +791,15 @@ function usesMkvPlayer(path) {
  *   videoCopy?: boolean,
  * }} [options]
  */
-function startMkvPlayer(
-  path,
-  { autoplay = false, audio, startTime, playbackRate, useFfmpeg = false, videoCopy = false } = {}
-) {
+function startMkvPlayer(path, options = {}) {
+  const {
+    autoplay = false,
+    audio,
+    startTime,
+    playbackRate,
+    useFfmpeg = false,
+    videoCopy = false,
+  } = options;
   const player = new MkvPlayer(video, path, {
     audio,
     startTime,
@@ -1393,6 +1398,8 @@ vbSeek.addEventListener("change", () => {
 });
 
 // ---- シークバー・音量つまみに乗せたときの吹き出し ----
+// style.css の @media (max-height: 220px) と揃える（この高さ以下ではサムネイルを出さない）
+const TIP_THUMB_MIN_WINDOW_HEIGHT = 220;
 // シークバーはカーソル位置の時刻（チャプターがあればタイトル、FFmpeg 設定時はサムネイルも）、
 // 音量つまみは今の音量を出す。
 let volumeHover = false;
@@ -1440,7 +1447,9 @@ function showVideoSeekTip(clientX, { cacheOnly = false } = {}) {
         positionBarTip(vbTip, clientX, vbSeek);
         return;
       }
-      if (vbTipImg.getAttribute("src") === url && vbTipImg.complete && vbTipImg.naturalWidth > 0) {
+      const sameReady =
+        vbTipImg.getAttribute("src") === url && vbTipImg.complete && vbTipImg.naturalWidth > 0;
+      if (sameReady) {
         vbTipImg.hidden = false;
         positionBarTip(vbTip, clientX, vbSeek);
         return;
@@ -1553,8 +1562,6 @@ function seekImageTo(i) {
   imageSeekTimer = setTimeout(flush, IMAGE_SEEK_INTERVAL_MS);
 }
 
-// style.css の @media (max-height: 220px) と揃える（この高さ以下ではサムネイルを出さない）
-const TIP_THUMB_MIN_WINDOW_HEIGHT = 220;
 let lastTipKey = null;
 let lastTipRequested = false;
 let lastTipClientX = 0;

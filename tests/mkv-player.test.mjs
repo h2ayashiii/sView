@@ -315,7 +315,7 @@ describe("MkvPlayer", () => {
     }
   });
 
-  it("canFfmpegAudio 時は非対応音声も選択可にし既定音声が非対応なら救済する", async () => {
+  it("canFfmpegAudio 時は非対応音声を救済し選択可にする", async () => {
     const prevMediaSource = globalThis.MediaSource;
     globalThis.MediaSource = /** @type {any} */ ({
       isTypeSupported: (mime) => mime === 'video/mp4; codecs="avc1.64001F"',
@@ -354,7 +354,10 @@ describe("MkvPlayer", () => {
     try {
       const player = new MkvPlayer({}, "/tmp/sample.mkv", {
         canFfmpegAudio: true,
-        onAudioFallback: (idx) => fallbacks.push(idx),
+        onAudioFallback: (idx) => {
+          fallbacks.push(idx);
+          return true;
+        },
       });
       await player.open(null);
       assert.deepEqual(fallbacks, [0]);

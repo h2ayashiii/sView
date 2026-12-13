@@ -55,7 +55,7 @@ export function createVideoPreview({
     cache.set(key, url);
     while (cache.size > cacheMax) {
       const oldest = cache.keys().next().value;
-      if (oldest == null) break;
+      if (oldest === undefined) break;
       const oldUrl = cache.get(oldest);
       cache.delete(oldest);
       if (oldUrl) revokeObjectURL(oldUrl);

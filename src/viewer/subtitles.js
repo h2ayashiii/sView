@@ -59,7 +59,7 @@ export function createSubtitleController({ video, invoke, isCurrentToken }) {
       applyCues(chosen.cues);
       return;
     }
-    if (chosen.streamIndex == null || !chosen.path) return;
+    if (chosen.streamIndex === undefined || !chosen.path) return;
     subtitleLoading = true;
     try {
       const cues = await invoke("video_subtitle_cues", {
