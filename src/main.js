@@ -857,7 +857,7 @@ function switchMkvAudio(n) {
   const autoplay = !video.paused && !video.ended;
   const playbackRate = video.playbackRate;
   const useFfmpeg = !!old.options.useFfmpeg || !!track.needsFfmpeg;
-  const videoCopy = track.needsFfmpeg ? true : !!old.options.videoCopy;
+  const videoCopy = !!track.needsFfmpeg || !!old.options.videoCopy;
   old.destroy();
   startMkvPlayer(old.path, {
     autoplay,

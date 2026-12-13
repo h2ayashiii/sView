@@ -76,9 +76,8 @@ export function createVideoPreview({
       .then((raw) => {
         const bytes = toBytes(raw);
         if (!bytes.byteLength) return null;
-        const url = createObjectURL(
-          new Blob([/** @type {BlobPart} */ (bytes)], { type: "image/jpeg" })
-        );
+        const blob = new Blob([/** @type {BlobPart} */ (bytes)], { type: "image/jpeg" });
+        const url = createObjectURL(blob);
         touchCache(key, url);
         return url;
       })
