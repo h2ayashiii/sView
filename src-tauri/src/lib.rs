@@ -1,6 +1,9 @@
 mod archive;
 mod assoc;
 mod audio;
+mod ffmpeg;
+mod ffmpeg_media;
+mod ffmpeg_stream;
 mod info;
 mod listing;
 mod logging;
@@ -312,7 +315,7 @@ pub fn run() {
             tauri::WindowEvent::CloseRequested { api, .. } => match window.label() {
                 // 設定ウィンドウは閉じずに隠す。破棄してしまうと
                 // 開き直すたびに作り直しになり、閉じ忘れるとアプリが残り続ける
-                "settings" | "shortcuts" | info::INFO_LABEL => {
+                "settings" | "shortcuts" | info::INFO_LABEL | ffmpeg::FFMPEG_LABEL => {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -389,6 +392,7 @@ pub fn run() {
         .manage(AspectLock::new())
         .manage(FolderWatcher::new())
         .manage(MkvStreams(PerWindow::new()))
+        .manage(ffmpeg_stream::FfmpegEncoderCache::new())
         .manage(info::InfoTargetState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             window::set_window_kind,
@@ -401,6 +405,11 @@ pub fn run() {
             settings::save_settings,
             settings::open_settings_window,
             settings::open_shortcuts_window,
+            ffmpeg::open_ffmpeg_window,
+            ffmpeg::check_ffmpeg,
+            ffmpeg_media::video_metadata,
+            ffmpeg_media::video_subtitle_cues,
+            ffmpeg_media::video_thumbnail,
             logging::reveal_in_file_manager,
             logging::open_log_folder,
             window::fit_window_to_image,
@@ -417,6 +426,7 @@ pub fn run() {
             mkv::subtitles::video_subtitles,
             mkv::video_needs_stream,
             mkv::mkv_open,
+            mkv::ffmpeg_open,
             mkv::mkv_init,
             mkv::mkv_seek,
             mkv::mkv_read,

@@ -94,16 +94,18 @@ export class MkvPlayer {
   }
 
   // 音声トラックの一覧（右クリックメニューの「音声」に出す）。
-  // リマックスできない・WebView が再生できない音声は disabled
+  // リマックスできない・WebView が再生できない音声は disabled（FFmpeg 連携時は選択可）
   get audioTracks() {
     const info = this.info;
     if (!info) return [];
+    const allowFfmpeg = !!this.options.canFfmpegAudio;
     return info.audioTracks.map((t, i) => ({
       label: t.name ?? "",
       language: t.language ?? "",
       codec: t.codec,
       enabled: info.audio === i,
-      disabled: !this.audioPlayable(t),
+      disabled: !allowFfmpeg && !this.audioPlayable(t),
+      needsFfmpeg: !this.options.useFfmpeg && !this.audioPlayable(t),
     }));
   }
 
@@ -130,18 +132,39 @@ export class MkvPlayer {
   // Rust 側で動画を開き、WebView が再生できる組み合わせ（映像・音声）を決める
   async open(audio) {
     const { invoke } = window.__TAURI__.core;
-    let info = await invoke("mkv_open", { path: this.path, audio: audio ?? null, transcode: null });
+    const useFfmpeg = !!this.options.useFfmpeg;
+    let videoCopy = !!this.options.videoCopy;
+    let info = useFfmpeg
+      ? await invoke("ffmpeg_open", { path: this.path, audio: audio ?? null, videoCopy })
+      : await invoke("mkv_open", { path: this.path, audio: audio ?? null, transcode: null });
     if (this.closed) return this.close(info.id);
     if (!MediaSource.isTypeSupported(MkvPlayer.mime(info.videoCodec, null))) {
-      // M3 以降でも WebView が再生できない AV1 プロファイルなら変換モードへフォールバックする
+      // M3 以降でも WebView が再生できない AV1 プロファイルや、videoCopy で通らない映像は変換モードへフォールバックする
       if (info.canTranscode) {
         this.close(info.id);
-        info = await invoke("mkv_open", { path: this.path, audio: audio ?? null, transcode: true });
+        if (useFfmpeg) {
+          videoCopy = false;
+          info = await invoke("ffmpeg_open", {
+            path: this.path,
+            audio: audio ?? null,
+            videoCopy: false,
+          });
+        } else {
+          info = await invoke("mkv_open", {
+            path: this.path,
+            audio: audio ?? null,
+            transcode: true,
+          });
+        }
         if (this.closed) return this.close(info.id);
       }
       if (!MediaSource.isTypeSupported(MkvPlayer.mime(info.videoCodec, null))) {
         this.close(info.id);
-        throw new Error(`この ${this.mediaLabel()} の映像は、この Mac では再生できません`);
+        throw new Error(
+          useFfmpeg
+            ? "FFmpeg で変換した映像をこの環境では再生できません"
+            : `この ${this.mediaLabel()} の映像は、この Mac では再生できません`
+        );
       }
     }
     const audioMime = info.audioCodec
@@ -155,13 +178,29 @@ export class MkvPlayer {
       const alt = info.audioTracks.findIndex((t) => this.audioPlayable(t));
       const transcode = info.transcoded ? true : null;
       this.close(info.id);
-      info = await invoke("mkv_open", { path: this.path, audio: alt, transcode });
+      info = useFfmpeg
+        ? await invoke("ffmpeg_open", { path: this.path, audio: alt, videoCopy })
+        : await invoke("mkv_open", { path: this.path, audio: alt, transcode });
       if (this.closed) return this.close(info.id);
     }
     this.id = info.id;
     this.info = info;
-    // 初めて開くとき（音声を選び直したときは除く）だけ、既定の音声を鳴らせないことを知らせる
-    if (audio == null) this.noticeAudio();
+    // 初めて開くとき、既定の音声が非対応で FFmpeg 連携が有効なら映像無変換＋音声のみ変換へ救済する
+    if (audio == null && !useFfmpeg) {
+      const tracks = info.audioTracks;
+      if (tracks.length > 0) {
+        const wantedIndex = tracks.findIndex((t) => t.default);
+        const targetIndex = wantedIndex >= 0 ? wantedIndex : 0;
+        const wanted = tracks[targetIndex];
+        if (!this.audioPlayable(wanted) && this.options.onAudioFallback?.(targetIndex)) {
+          this.closed = true;
+          this.close(info.id);
+          this.id = null;
+          return;
+        }
+      }
+      this.noticeAudio();
+    }
   }
 
   noticeAudio() {

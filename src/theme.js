@@ -55,6 +55,9 @@ export function applyTheme(settings) {
   s.setProperty("--scroll", rgba(ink, 0.22));
   s.setProperty("--scroll-hover", rgba(ink, 0.34));
   s.setProperty("--accent", dark ? "#5a82e6" : "#3563d6");
+  s.setProperty("--status-ok", dark ? "#5fd39b" : "#1f7a4c");
+  s.setProperty("--status-error", dark ? "#e08a8a" : "#c43c3c");
+  s.setProperty("--status-warn", dark ? "#e8a33c" : "#a66500");
   s.setProperty(
     "--select-arrow",
     `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='${arrow}' stroke-width='1.4'/%3E%3C/svg%3E")`

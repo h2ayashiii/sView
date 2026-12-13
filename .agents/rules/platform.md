@@ -5,7 +5,7 @@ globs: "src-tauri/src/lib.rs, src-tauri/src/platform/*.rs, src-tauri/src/logging
 
 # Platform specifics (macOS / Windows), windows, bundling
 
-- The windows in `tauri.conf.json` (`main` / `settings` / `shortcuts` / `info`) are `"create": false`; `create_configured_windows()` builds
+- The windows in `tauri.conf.json` (`main` / `settings` / `shortcuts` / `info` / `ffmpeg`) are `"create": false`; `create_configured_windows()` builds
   them from the same config in `setup()`. That detour exists only so `data_directory()` can be set:
   on Windows an unspecified WebView2 user-data folder is created next to the exe
   (`C:\Program Files\sView\sview.exe.WebView2`) and the app fails to start. It is pointed at
@@ -48,7 +48,7 @@ globs: "src-tauri/src/lib.rs, src-tauri/src/platform/*.rs, src-tauri/src/logging
   With `transparent: true` + `decorations: false` + `hasShadow = true`, macOS WindowServer paints
   a full-strength dark outline and drop shadow around the window's alpha silhouette (even at low
   `backgroundOpacity`, and with rough corner-radius edges). Opaque auxiliary windows (`settings`,
-  `shortcuts`, `info`) keep the default OS shadow.
+  `shortcuts`, `info`, `ffmpeg`) keep the default OS shadow.
 - macOS: a file opened from Finder/Dock arrives via `RunEvent::Opened`, not argv. `open_in_viewer` opens it
   in a viewer window that has shown nothing yet (`KindState.shown` is `None` and not `claimed` — e.g. `main`
   right after launch), otherwise in a **new** viewer window (`create_viewer_window`: label `viewer-N`, built

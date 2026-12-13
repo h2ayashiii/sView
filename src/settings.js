@@ -1,3 +1,4 @@
+import { ffmpegStatusBadge } from "./ffmpeg-format.js";
 import {
   HIDDEN_DEFAULTS,
   normalizeSettings,
@@ -55,6 +56,7 @@ invoke("app_version")
 
 let settings = { ...SETTINGS_DEFAULTS };
 const controls = new Map(); // key -> 値を書き戻す関数
+const statusRenderers = []; // 設定変更時に補助バッジ等を更新する関数
 let statusTimer = null;
 
 function setStatus(text, isError = false) {
@@ -91,6 +93,7 @@ function update(key, value) {
 // type: "action" の行から呼ぶ処理。settings-defs.js は本体ウィンドウからも読む
 // 純粋なデータなので、実際の処理はこちら側に置く
 const ACTIONS = {
+  openFfmpeg: () => invoke("open_ffmpeg_window"),
   openLogFolder: () => invoke("open_log_folder"),
   openShortcuts: () => invoke("open_shortcuts_window"),
 };
@@ -164,6 +167,25 @@ function buildRow(item) {
     label.htmlFor = input.id = `set-${item.key}`;
   } else if (item.type === "action") {
     // 値を持たない行なので controls には入れない（render() の対象外）
+    if (item.action === "openFfmpeg") {
+      const badge = document.createElement("span");
+      badge.className = "ff-badge";
+      badge.hidden = true;
+      statusRenderers.push(() => {
+        const state = ffmpegStatusBadge(settings.ffmpegPath, settings.ffmpegCheck);
+        if (!state) {
+          badge.hidden = true;
+          badge.textContent = "";
+          badge.title = "";
+          return;
+        }
+        badge.hidden = false;
+        badge.className = `ff-badge ${state.status}`;
+        badge.textContent = state.label;
+        badge.title = state.title;
+      });
+      control.appendChild(badge);
+    }
     const button = document.createElement("button");
     button.className = "ghost";
     button.textContent = item.buttonLabel ?? "実行";
@@ -347,6 +369,7 @@ function build() {
 
 function render() {
   for (const [key, apply] of controls) apply(settings[key]);
+  for (const updateStatus of statusRenderers) updateStatus();
   applySettingsTheme();
 }
 

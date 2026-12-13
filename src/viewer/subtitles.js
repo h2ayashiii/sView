@@ -11,31 +11,27 @@ const SUBTITLE_LINE = -2;
 
 export function createSubtitleController({ video, invoke, isCurrentToken }) {
   let subtitleTextTrack = null;
-  // 表示中の動画の字幕トラック（Rust の SubtitleTrack の配列）
+  // 表示中の動画の字幕トラック（ネイティブ抽出済み cues または FFmpeg オンデマンド抽出対象）
+  /** @type {Array<{ name: string, language: string, cues: Array<{ start: number, end: number, text: string }> | null, streamIndex?: number, path?: string }>} */
   let subtitleTracks = [];
   // 表示している字幕の番号（-1 = オフ）
   let subtitleIndex = -1;
   // 字幕を読み込んでいる最中か（右クリックメニューで「読み込み中」と出す）
   let subtitleLoading = false;
+  let selectToken = 0;
 
   function ensureSubtitleTextTrack() {
     if (!subtitleTextTrack) subtitleTextTrack = video.addTextTrack("subtitles", "sView");
     return subtitleTextTrack;
   }
 
-  // 字幕 n を表示する（-1 で消す）。選んだものは保存しない
-  function selectSubtitle(n) {
-    subtitleIndex = n >= 0 && n < subtitleTracks.length ? n : -1;
-    if (!subtitleTextTrack && subtitleIndex < 0) return;
+  /** @param {Array<{ start: number, end: number, text: string }>} cues */
+  function applyCues(cues) {
     const track = ensureSubtitleTextTrack();
     // disabled のあいだは cues が null なので、いったん hidden にしてから空にする
     track.mode = "hidden";
     for (const cue of Array.from(track.cues ?? [])) track.removeCue(cue);
-    if (subtitleIndex < 0) {
-      track.mode = "disabled";
-      return;
-    }
-    for (const { start, end, text } of subtitleTracks[subtitleIndex].cues) {
+    for (const { start, end, text } of cues) {
       if (end <= start) continue;
       const cue = new VTTCue(start, end, text);
       // 既定（line: "auto"）では動画の下端に張り付くので、1 行分だけ上に離す
@@ -46,7 +42,43 @@ export function createSubtitleController({ video, invoke, isCurrentToken }) {
     track.mode = "showing";
   }
 
+  // 字幕 n を表示する（-1 で消す）。選んだものは保存しない
+  async function selectSubtitle(n) {
+    const req = ++selectToken;
+    subtitleIndex = n >= 0 && n < subtitleTracks.length ? n : -1;
+    if (!subtitleTextTrack && subtitleIndex < 0) return;
+    if (subtitleIndex < 0) {
+      const track = ensureSubtitleTextTrack();
+      track.mode = "hidden";
+      for (const cue of Array.from(track.cues ?? [])) track.removeCue(cue);
+      track.mode = "disabled";
+      return;
+    }
+    const chosen = subtitleTracks[subtitleIndex];
+    if (chosen.cues) {
+      applyCues(chosen.cues);
+      return;
+    }
+    if (chosen.streamIndex === undefined || !chosen.path) return;
+    subtitleLoading = true;
+    try {
+      const cues = await invoke("video_subtitle_cues", {
+        path: chosen.path,
+        streamIndex: chosen.streamIndex,
+      });
+      if (req !== selectToken) return;
+      chosen.cues = cues;
+      if (subtitleIndex === n) applyCues(cues);
+    } catch (e) {
+      console.warn("字幕を抽出できませんでした", e);
+      if (req === selectToken && subtitleIndex === n) subtitleIndex = -1;
+    } finally {
+      if (req === selectToken) subtitleLoading = false;
+    }
+  }
+
   function clearSubtitles() {
+    selectToken++;
     subtitleTracks = [];
     subtitleLoading = false;
     selectSubtitle(-1);
@@ -65,7 +97,23 @@ export function createSubtitleController({ video, invoke, isCurrentToken }) {
     }
     if (!isCurrentToken(token)) return; // 既に別のファイルへ移動している
     subtitleLoading = false;
-    subtitleTracks = tracks.filter((t) => t.cues.length > 0);
+    const nativeTracks = tracks.filter((t) => t.cues.length > 0);
+    if (nativeTracks.length > 0) {
+      subtitleTracks = nativeTracks;
+    }
+  }
+
+  // FFmpeg の軽量プローブで見つかったテキスト字幕一覧を登録する（本文は選んだときだけ抽出）
+  function setFfmpegSubtitleTracks(path, tracks, token) {
+    if (!isCurrentToken(token)) return;
+    if (subtitleTracks.length > 0 || !Array.isArray(tracks) || tracks.length === 0) return;
+    subtitleTracks = tracks.map((t) => ({
+      name: t.name ?? "",
+      language: t.language ?? "",
+      cues: null,
+      streamIndex: t.index,
+      path,
+    }));
   }
 
   // 右クリックメニューの「字幕」。合わせると「オフ」と字幕トラックの一覧を出す
@@ -96,6 +144,7 @@ export function createSubtitleController({ video, invoke, isCurrentToken }) {
     selectSubtitle,
     clearSubtitles,
     loadSubtitles,
+    setFfmpegSubtitleTracks,
     subtitleMenuItem,
   };
 }

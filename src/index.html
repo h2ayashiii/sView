@@ -94,9 +94,13 @@
            上段にシークバー、下段は左に再生時間・中央に再生ボタン類・右に音量。
            ウィンドウのドラッグ領域にはしない（シーク操作がウィンドウの移動にならないように） -->
       <div id="videobar" class="ctlbar">
-        <!-- シークバー・音量つまみにカーソルを乗せたときの時刻 / 音量の表示 -->
-        <div id="vb-tip" class="ctl-tip" hidden></div>
+        <!-- シークバー・音量つまみにカーソルを乗せたときのサムネイルプレビューと時刻 / 音量の表示 -->
+        <div id="vb-tip" class="ctl-tip" hidden>
+          <img id="vb-tip-img" alt="" draggable="false" decoding="async" hidden />
+          <span id="vb-tip-label"></span>
+        </div>
         <div class="vb-top">
+          <div id="vb-chapters" aria-hidden="true"></div>
           <input id="vb-seek" type="range" min="0" max="1000" step="1" value="0" aria-label="再生位置" />
         </div>
         <div class="vb-bottom">

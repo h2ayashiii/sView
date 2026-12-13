@@ -3,6 +3,7 @@ import { normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
 import { resolveShortcutAction } from "./shortcut-defs.js";
 import { createArchiveCache } from "./viewer/archive-cache.js";
 import { audioTrackLabel, audioTrackList, selectedAudioTrack } from "./viewer/audio-tracks.js";
+import { chapterMarkerRatios, chapterMenuItem, formatSeekTipText } from "./viewer/chapters.js";
 import { createContextMenu } from "./viewer/context-menu.js";
 import { createDeleteConfirm } from "./viewer/delete-confirm.js";
 import { createMediaSessionController, detectImageMime } from "./viewer/media-session.js";
@@ -30,13 +31,8 @@ import {
 } from "./viewer/playback.js";
 import { createSeekPreview, previewEntries } from "./viewer/seek-preview.js";
 import { createSubtitleController } from "./viewer/subtitles.js";
-import {
-  positionBarTip,
-  RANGE_THUMB_PX,
-  rangeRatioAt,
-  showBarTip,
-  syncRangeFill,
-} from "./viewer/tooltips.js";
+import { positionBarTip, RANGE_THUMB_PX, rangeRatioAt, syncRangeFill } from "./viewer/tooltips.js";
+import { createVideoPreview } from "./viewer/video-preview.js";
 import { createWheelController, WHEEL_SEEK_S } from "./viewer/wheel.js";
 
 // sView - minimal frameless image viewer
@@ -61,11 +57,14 @@ const vbFwd = /** @type {HTMLButtonElement} */ (document.getElementById("vb-fwd"
 const vbPrev = /** @type {HTMLButtonElement} */ (document.getElementById("vb-prev"));
 const vbNext = /** @type {HTMLButtonElement} */ (document.getElementById("vb-next"));
 const vbSeek = /** @type {HTMLInputElement} */ (document.getElementById("vb-seek"));
+const vbChapters = document.getElementById("vb-chapters");
 const vbVolume = /** @type {HTMLInputElement} */ (document.getElementById("vb-volume"));
 const vbTime = document.getElementById("vb-time");
 const vbDuration = document.getElementById("vb-duration");
 const vbRate = /** @type {HTMLButtonElement} */ (document.getElementById("vb-rate"));
 const vbTip = document.getElementById("vb-tip");
+const vbTipImg = /** @type {HTMLImageElement} */ (document.getElementById("vb-tip-img"));
+const vbTipLabel = document.getElementById("vb-tip-label");
 const ibPrev = /** @type {HTMLButtonElement} */ (document.getElementById("ib-prev"));
 const ibNext = /** @type {HTMLButtonElement} */ (document.getElementById("ib-next"));
 const ibSeek = /** @type {HTMLInputElement} */ (document.getElementById("ib-seek"));
@@ -158,6 +157,11 @@ const seekPreview = createSeekPreview({
   getArchivePath: () => archivePath,
   peekBlobPromise,
   getShownEntries: shownEntries,
+});
+
+const videoPreview = createVideoPreview({
+  invoke,
+  isEnabled: () => showingVideo && settings.videoSeekPreview && hasFfmpegConfigured(),
 });
 
 // ---- zoom / pan state ----
@@ -603,6 +607,7 @@ async function show() {
     } else {
       setArtwork(null);
       loadSubtitles(images[index], token);
+      loadVideoMetadata(images[index], token);
       onVideoReady(() => {
         if (token === showToken) fitWindowToImage();
       });
@@ -723,6 +728,8 @@ async function loadVideo(path, autoplay, token) {
   resetPlaybackRate();
   setVolume(mediaVolume());
   video.muted = mediaMuted();
+  videoFallbackAutoplay = autoplay;
+  ffmpegFallbackPath = null;
   if (usesMkvPlayer(path)) {
     startMkvPlayer(path, { autoplay });
     syncVideoBar();
@@ -748,12 +755,21 @@ async function loadVideo(path, autoplay, token) {
   if (autoplay) playVideo();
 }
 
-// ---- MKV・AV1 ストリーム（macOS） ----
+// ---- MKV・AV1・FFmpeg ストリーム ----
 // macOS の WKWebView は MKV を再生できず、M1 / M2 世代では AV1 も再生できない。
-// Rust 側で fragmented MP4 へ詰め直し（必要なら rav1d + VideoToolbox で変換）して MSE で再生する
+// Rust 側で fragmented MP4 へ詰め直し（必要なら rav1d + VideoToolbox で変換）して MSE で再生する。
+// また、ユーザーが FFmpeg 連携を設定している場合、OS や既存のリマックス経路で再生できない
+// 動画コーデックは FFmpeg によるリアルタイム変換へフォールバックする
 let mkvPlayer = null;
-// MKV の音声の知らせ・エラーを出しておく長さ（文が長いので、ふつうの案内より長く出す）
+let videoFallbackAutoplay = false;
+/** @type {string | null} */
+let ffmpegFallbackPath = null;
+// MKV / FFmpeg の知らせ・エラーを出しておく長さ（文が長いので、ふつうの案内より長く出す）
 const MKV_NOTICE_MS = 4000;
+
+function hasFfmpegConfigured() {
+  return typeof settings.ffmpegPath === "string" && settings.ffmpegPath.trim().length > 0;
+}
 
 function usesMkvPlayer(path) {
   return IS_MAC && extOf(path) === "mkv";
@@ -761,16 +777,67 @@ function usesMkvPlayer(path) {
 
 /**
  * @param {string} path
- * @param {{ autoplay?: boolean, audio?: number, startTime?: number, playbackRate?: number }} [options]
+ * @param {{
+ *   autoplay?: boolean,
+ *   audio?: number,
+ *   startTime?: number,
+ *   playbackRate?: number,
+ *   useFfmpeg?: boolean,
+ *   videoCopy?: boolean,
+ * }} [options]
  */
-function startMkvPlayer(path, { autoplay = false, audio, startTime, playbackRate } = {}) {
+function startMkvPlayer(path, options = {}) {
+  const {
+    autoplay = false,
+    audio,
+    startTime,
+    playbackRate,
+    useFfmpeg = false,
+    videoCopy = false,
+  } = options;
   const player = new MkvPlayer(video, path, {
     audio,
     startTime,
     playbackRate,
+    useFfmpeg,
+    videoCopy,
+    canFfmpegAudio: hasFfmpegConfigured(),
     play: autoplay ? playVideo : null,
+    onAudioFallback: (targetAudio) => {
+      if (mkvPlayer !== player || !hasFfmpegConfigured() || !MkvPlayer.isSupported()) {
+        return false;
+      }
+      if (ffmpegFallbackPath === path) return false;
+      ffmpegFallbackPath = path;
+      mkvPlayer = null;
+      startMkvPlayer(path, {
+        autoplay,
+        audio: targetAudio,
+        startTime,
+        playbackRate,
+        useFfmpeg: true,
+        videoCopy: true,
+      });
+      showToast("音声を FFmpeg で変換して再生しています", "notice", MKV_NOTICE_MS);
+      return true;
+    },
     onError: (e) => {
       if (mkvPlayer !== player) return;
+      // 通常の MKV リマックス等で開けなかった動画は、FFmpeg が設定されていれば 1 回だけフォールバックする
+      if (
+        !useFfmpeg &&
+        showingVideo &&
+        hasFfmpegConfigured() &&
+        ffmpegFallbackPath !== path &&
+        MkvPlayer.isSupported()
+      ) {
+        ffmpegFallbackPath = path;
+        player.destroy();
+        mkvPlayer = null;
+        startMkvPlayer(path, { autoplay, audio, startTime, playbackRate, useFfmpeg: true });
+        showToast("FFmpeg で変換しながら再生しています", "notice", MKV_NOTICE_MS);
+        return;
+      }
       showError(`${e?.message ?? e}: ${baseName(path)}`);
     },
     onNotice: (message) => {
@@ -781,7 +848,7 @@ function startMkvPlayer(path, { autoplay = false, audio, startTime, playbackRate
   player.start();
 }
 
-// MKV の音声を選び直す。音声は 1 本だけ詰め直しているので、今の位置から開き直す
+// MKV / FFmpeg の音声を選び直す。音声は 1 本だけ流しているので、今の位置から開き直す
 function switchMkvAudio(n) {
   const old = mkvPlayer;
   const track = old?.audioTracks[n];
@@ -789,8 +856,17 @@ function switchMkvAudio(n) {
   const startTime = video.currentTime;
   const autoplay = !video.paused && !video.ended;
   const playbackRate = video.playbackRate;
+  const useFfmpeg = !!old.options.useFfmpeg || !!track.needsFfmpeg;
+  const videoCopy = !!track.needsFfmpeg || !!old.options.videoCopy;
   old.destroy();
-  startMkvPlayer(old.path, { autoplay, audio: n, startTime, playbackRate });
+  startMkvPlayer(old.path, {
+    autoplay,
+    audio: n,
+    startTime,
+    playbackRate,
+    useFfmpeg,
+    videoCopy,
+  });
 }
 
 // 設定「動画が終わったら」「曲が終わったら」（"next" / "repeat" / "stop"）
@@ -807,6 +883,9 @@ function mediaLoop() {
 // （Windows では再生中のファイルをゴミ箱へ送れないことがあるため）
 function unloadVideo() {
   clearSubtitles();
+  clearVideoMetadata();
+  videoPreview.clear();
+  ffmpegFallbackPath = null;
   if (mkvPlayer) {
     mkvPlayer.destroy();
     mkvPlayer = null;
@@ -1042,10 +1121,34 @@ for (const type of [
 
 video.addEventListener("error", () => {
   if (!showingMedia || !video.getAttribute("src")) return;
-  const name = baseName(images[index] ?? "");
+  const path = images[index] ?? "";
+  const name = baseName(path);
   const kind = showingAudio ? "音楽ファイル" : "動画";
   // 3: デコードできない / 4: 形式に対応していない。どちらも OS 側の再生機能の問題
   const code = video.error?.code;
+  if (
+    (code === 3 || code === 4) &&
+    showingVideo &&
+    !mkvPlayer &&
+    path &&
+    ffmpegFallbackPath !== path &&
+    hasFfmpegConfigured() &&
+    MkvPlayer.isSupported()
+  ) {
+    ffmpegFallbackPath = path;
+    const playbackRate = video.playbackRate;
+    // 元ファイルのハンドルを手放してから MSE 再生へ切り替える
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    startMkvPlayer(path, {
+      autoplay: videoFallbackAutoplay,
+      playbackRate,
+      useFfmpeg: true,
+    });
+    showToast("FFmpeg で変換しながら再生しています", "notice", MKV_NOTICE_MS);
+    return;
+  }
   showError(
     code === 3 || code === 4
       ? `この${kind}は再生できません（OS が対応していない形式です）: ${name}`
@@ -1053,28 +1156,119 @@ video.addEventListener("error", () => {
   );
 });
 
-// ---- 音声の切り替え（副音声） ----
-function currentAudioTrackList() {
-  return audioTrackList(showingVideo, mkvPlayer, video);
+// ---- 動画メタデータ（チャプター・FFmpeg 音声トラック・テキスト字幕一覧） ----
+/** @type {import("./types.d.ts").VideoChapter[]} */
+let videoChapters = [];
+/** @type {import("./types.d.ts").RemuxAudioTrack[]} */
+let ffmpegAudioTracks = [];
+
+function renderChapterMarkers() {
+  vbChapters.replaceChildren();
+  if (!showingVideo || videoChapters.length === 0) return;
+  const ratios = chapterMarkerRatios(videoChapters, video.duration);
+  for (const r of ratios) {
+    const mark = document.createElement("span");
+    mark.className = "vb-chapter-mark";
+    mark.style.left = `${(r * 100).toFixed(3)}%`;
+    vbChapters.appendChild(mark);
+  }
 }
 
-// 選んだ 1 つだけを有効にする（複数を有効にすると重ねて鳴る WebView がある）
+function clearVideoMetadata() {
+  videoChapters = [];
+  ffmpegAudioTracks = [];
+  renderChapterMarkers();
+}
+
+function jumpToChapter(start) {
+  if (!showingVideo || !Number.isFinite(start)) return;
+  video.currentTime = Math.max(0, start);
+  syncVideoBar();
+}
+
+// FFmpeg が設定されているときだけ、非同期で 1 回ヘッダを読んでチャプター・音声・字幕一覧を取得する
+async function loadVideoMetadata(path, token) {
+  clearVideoMetadata();
+  if (!hasFfmpegConfigured()) return;
+  try {
+    const meta = await invoke("video_metadata", { path });
+    if (token !== showToken) return;
+    videoChapters = meta.chapters ?? [];
+    ffmpegAudioTracks = meta.audioTracks ?? [];
+    renderChapterMarkers();
+    setFfmpegSubtitleTracks(path, meta.subtitleTracks ?? [], token);
+  } catch (e) {
+    console.warn("動画メタデータを取得できませんでした", e);
+  }
+}
+
+video.addEventListener("loadedmetadata", renderChapterMarkers);
+video.addEventListener("durationchange", renderChapterMarkers);
+
+// ---- 音声の切り替え（副音声） ----
+function currentAudioTrackList() {
+  const native = audioTrackList(showingVideo, mkvPlayer, video);
+  if (native?.length) return native;
+  if (showingVideo && !mkvPlayer && ffmpegAudioTracks.length > 1) {
+    const defIdx = ffmpegAudioTracks.findIndex((t) => t.default);
+    const active = defIdx >= 0 ? defIdx : 0;
+    return ffmpegAudioTracks.map((t, i) => ({
+      label: t.name ?? "",
+      language: t.language ?? "",
+      codec: t.codec,
+      enabled: i === active,
+      disabled: false,
+    }));
+  }
+  return native;
+}
+
+// 選んだ 1 つだけを有効にする（複数を有効にすると重ねて鳴る WebView がある）。
+// WebView が audioTracks を出さない環境でも、FFmpeg 連携時は映像無変換＋音声変換で切り替える
 function selectAudioTrack(n) {
   if (mkvPlayer) {
     switchMkvAudio(n);
     return;
   }
-  const tracks = currentAudioTrackList();
-  if (!tracks || n < 0 || n >= tracks.length) return;
-  for (let i = 0; i < tracks.length; i++) tracks[i].enabled = i === n;
+  const native = video.audioTracks;
+  if (native && n >= 0 && n < native.length) {
+    for (let i = 0; i < native.length; i++) native[i].enabled = i === n;
+    return;
+  }
+  const path = images[index];
+  if (
+    showingVideo &&
+    path &&
+    n >= 0 &&
+    n < ffmpegAudioTracks.length &&
+    hasFfmpegConfigured() &&
+    MkvPlayer.isSupported()
+  ) {
+    const startTime = video.currentTime;
+    const autoplay = !video.paused && !video.ended;
+    const playbackRate = video.playbackRate;
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    startMkvPlayer(path, {
+      autoplay,
+      audio: n,
+      startTime,
+      playbackRate,
+      useFfmpeg: true,
+      videoCopy: true,
+    });
+    showToast("音声を FFmpeg で切り替えました", "notice", MKV_NOTICE_MS);
+  }
 }
 
 // ---- 字幕 ----
-const { clearSubtitles, loadSubtitles, subtitleMenuItem } = createSubtitleController({
+const subtitleCtl = createSubtitleController({
   video,
   invoke,
   isCurrentToken: (token) => token === showToken,
 });
+const { clearSubtitles, loadSubtitles, setFfmpegSubtitleTracks, subtitleMenuItem } = subtitleCtl;
 
 // ---- 音楽 ----
 // 再生は動画と同じ #video で行い（映像は出さない）、代わりにアートワークと曲名を出す。
@@ -1199,15 +1393,81 @@ vbSeek.addEventListener("change", () => {
 });
 
 // ---- シークバー・音量つまみに乗せたときの吹き出し ----
-// シークバーはカーソル位置の時刻、音量つまみは今の音量を出す。
+// style.css の @media (max-height: 220px) と揃える（この高さ以下ではサムネイルを出さない）
+const TIP_THUMB_MIN_WINDOW_HEIGHT = 220;
+// シークバーはカーソル位置の時刻（チャプターがあればタイトル、FFmpeg 設定時はサムネイルも）、
+// 音量つまみは今の音量を出す。
 let volumeHover = false;
+let videoTipToken = 0;
+let lastVideoTipClientX = 0;
 
 function showVideoTip(text, clientX, anchor) {
-  showBarTip(vbTip, text, clientX, anchor);
+  videoTipToken++;
+  videoPreview.cancel();
+  clearTipImg(vbTipImg);
+  vbTipLabel.textContent = text;
+  vbTip.hidden = false;
+  positionBarTip(vbTip, clientX, anchor);
 }
 
 function hideVideoTip() {
+  videoTipToken++;
+  videoPreview.cancel();
+  clearTipImg(vbTipImg);
   vbTip.hidden = true;
+}
+
+function showVideoSeekTip(clientX, { cacheOnly = false } = {}) {
+  if (!Number.isFinite(video.duration) || !(video.duration > 0)) return;
+  lastVideoTipClientX = clientX;
+  const time = rangeRatioAt(vbSeek, clientX) * video.duration;
+  vbTipLabel.textContent = formatSeekTipText(time, videoChapters);
+  vbTip.hidden = false;
+  positionBarTip(vbTip, clientX, vbSeek);
+  const path = showingVideo ? images[index] : null;
+  const allowThumb =
+    path &&
+    settings.videoSeekPreview &&
+    hasFfmpegConfigured() &&
+    window.innerHeight > TIP_THUMB_MIN_WINDOW_HEIGHT;
+  if (!allowThumb) {
+    videoTipToken++;
+    videoPreview.cancel();
+    clearTipImg(vbTipImg);
+    return;
+  }
+  const token = ++videoTipToken;
+  videoPreview.request({
+    path,
+    time,
+    duration: video.duration,
+    cacheOnly,
+    onReady(url) {
+      if (token !== videoTipToken || vbTip.hidden) return;
+      if (!url) {
+        clearTipImg(vbTipImg);
+        positionBarTip(vbTip, lastVideoTipClientX, vbSeek);
+        return;
+      }
+      const sameReady =
+        vbTipImg.getAttribute("src") === url && vbTipImg.complete && vbTipImg.naturalWidth > 0;
+      if (sameReady) {
+        vbTipImg.hidden = false;
+        positionBarTip(vbTip, lastVideoTipClientX, vbSeek);
+        return;
+      }
+      vbTipImg.onload = () => {
+        if (token !== videoTipToken || vbTip.hidden) return;
+        vbTipImg.hidden = false;
+        positionBarTip(vbTip, lastVideoTipClientX, vbSeek);
+      };
+      vbTipImg.onerror = () => {
+        if (token !== videoTipToken) return;
+        clearTipImg(vbTipImg);
+      };
+      vbTipImg.src = url;
+    },
+  });
 }
 
 function showVolumeTip() {
@@ -1219,8 +1479,7 @@ function showVolumeTip() {
 }
 
 vbSeek.addEventListener("pointermove", (e) => {
-  if (!Number.isFinite(video.duration) || !(video.duration > 0)) return;
-  showVideoTip(formatTime(rangeRatioAt(vbSeek, e.clientX) * video.duration), e.clientX, vbSeek);
+  showVideoSeekTip(e.clientX, { cacheOnly: seekDragging });
 });
 vbSeek.addEventListener("pointerleave", () => {
   if (!seekDragging) hideVideoTip();
@@ -1305,8 +1564,6 @@ function seekImageTo(i) {
   imageSeekTimer = setTimeout(flush, IMAGE_SEEK_INTERVAL_MS);
 }
 
-// style.css の @media (max-height: 220px) と揃える（この高さ以下ではサムネイルを出さない）
-const TIP_THUMB_MIN_WINDOW_HEIGHT = 220;
 let lastTipKey = null;
 let lastTipRequested = false;
 let lastTipClientX = 0;
@@ -2489,12 +2746,18 @@ function buildContextMenu() {
   ];
 }
 
-// 再生速度は動画・音楽の両方で出し、音声・字幕の切り替えは動画のときだけ足す
+// 再生速度は動画・音楽の両方で出し、音声・字幕・チャプターは動画のときだけ足す
 function mediaMenuItems() {
   if (!showingMedia) return [];
   const rate = playbackRateMenuItem(video.playbackRate, setPlaybackRate);
   if (!showingVideo) return [{ separator: true }, rate];
-  return [{ separator: true }, rate, audioMenuItem(), subtitleMenuItem()];
+  return [
+    { separator: true },
+    rate,
+    audioMenuItem(),
+    subtitleMenuItem(),
+    chapterMenuItem(videoChapters, video.currentTime, jumpToChapter),
+  ];
 }
 
 // 右クリックメニューの「音声」。音声が 2 つ以上あるときだけ選べる
@@ -2537,9 +2800,14 @@ window.addEventListener("resize", hideContextMenu);
 listen("settings-changed", (event) => {
   const previousMode = settings.windowSizeMode;
   const previousBinding = settings.bookBinding;
+  const previousFfmpeg = settings.ffmpegPath;
   settings = normalizeSettings(event.payload);
   settingsReady = true;
   applySettings();
+  if (!settings.videoSeekPreview || settings.ffmpegPath !== previousFfmpeg) {
+    videoPreview.clear();
+    clearTipImg(vbTipImg);
+  }
   if (showingBook && settings.bookBinding !== previousBinding) show();
   // ウィンドウのサイズの設定を切り替えたら、その設定の枠（「自由に変更」の 1 つ /
   // 「メディアに合わせる」の表示中の種類）の大きさ・位置へ戻し、縦横比を合わせ直す

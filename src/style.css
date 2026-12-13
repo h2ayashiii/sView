@@ -541,11 +541,77 @@ body {
   white-space: nowrap;
 }
 
-/* ウィンドウの高さが小さいときはサムネイルを省き、番号とファイル名だけ出す */
+/* 動画シークバーの吹き出し（#ib-tip と同じ構造: サムネイル + コンパクトな時刻/チャプター名） */
+#vb-tip {
+  width: max-content;
+  max-width: 100%;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  gap: 5px;
+}
+
+#vb-tip:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+#vb-tip-img {
+  display: block;
+  max-width: min(168px, calc(100vw - 28px));
+  max-height: min(120px, calc(100vh - 140px));
+  width: auto;
+  height: auto;
+  border-radius: 6px;
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.16),
+    0 6px 18px rgba(0, 0, 0, 0.55);
+}
+
+#vb-tip-img[hidden] {
+  display: none;
+}
+
+#vb-tip-label {
+  max-width: min(280px, calc(100vw - 28px));
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.85);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ウィンドウの高さが小さいときはサムネイルを省き、文字だけ出す */
 @media (max-height: 220px) {
-  #ib-tip-thumbs {
+  #ib-tip-thumbs,
+  #vb-tip-img {
     display: none;
   }
+}
+
+#vb-chapters {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: 50%;
+  height: 6px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.vb-chapter-mark {
+  position: absolute;
+  top: 0;
+  width: 1.5px;
+  height: 100%;
+  transform: translateX(-50%);
+  border-radius: 1px;
+  background: rgba(14, 14, 16, 0.72);
+  box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.35);
 }
 
 #ib-seek {
@@ -584,6 +650,7 @@ body {
 }
 
 .vb-top {
+  position: relative;
   display: flex;
   align-items: center;
   height: 16px;
