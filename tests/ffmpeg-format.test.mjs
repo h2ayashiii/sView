@@ -3,9 +3,11 @@ import { describe, it } from "node:test";
 
 import {
   buildCheckViewModel,
+  ffmpegStatusBadge,
   formatCheckedAt,
   formatEncoderLabel,
   formatEncoderList,
+  matchFfmpegCheck,
   normalizeFfmpegPath,
 } from "../src/ffmpeg-format.js";
 
@@ -106,5 +108,40 @@ describe("ffmpeg-format", () => {
     assert.match(vm.error ?? "", /ffmpeg 本体/);
     assert.equal(vm.rows[0]?.label, "実行ファイル");
     assert.equal(vm.rows[0]?.value, "/opt/homebrew/bin/ffprobe");
+  });
+
+  it("matchFfmpegCheck / ffmpegStatusBadge は連携状態ごとの簡易マークを返す", () => {
+    assert.equal(ffmpegStatusBadge("", null), null);
+
+    const okCheck = {
+      ok: true,
+      summary: "FFmpeg を確認しました",
+      error: null,
+      path: "/opt/homebrew/bin/ffmpeg",
+      version: "7.1.1",
+      versionLine: "ffmpeg version 7.1.1",
+      capabilities: null,
+      checkedAt: 1735689600000,
+    };
+    assert.equal(matchFfmpegCheck("/opt/homebrew/bin/ffmpeg", okCheck), okCheck);
+    assert.equal(matchFfmpegCheck("/other/ffmpeg", okCheck), null);
+
+    const okBadge = ffmpegStatusBadge("/opt/homebrew/bin/ffmpeg", okCheck);
+    assert.equal(okBadge?.status, "ok");
+    assert.equal(okBadge?.label, "連携済み");
+    assert.ok(okBadge?.title.includes("7.1.1"));
+
+    const pendingBadge = ffmpegStatusBadge("/other/ffmpeg", okCheck);
+    assert.equal(pendingBadge?.status, "pending");
+    assert.equal(pendingBadge?.label, "未確認");
+
+    const errBadge = ffmpegStatusBadge("/opt/homebrew/bin/ffprobe", {
+      ...okCheck,
+      ok: false,
+      summary: "ffprobe が指定されています",
+      path: "/opt/homebrew/bin/ffprobe",
+    });
+    assert.equal(errBadge?.status, "error");
+    assert.equal(errBadge?.label, "エラー");
   });
 });

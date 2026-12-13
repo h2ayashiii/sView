@@ -342,7 +342,8 @@ pub(crate) fn parse_mp4_muxer(stdout: &str) -> bool {
     for line in stdout.lines() {
         let trimmed = line.trim();
         if !in_list {
-            if trimmed == "--" {
+            // FFmpeg 6 以前は "--"、FFmpeg 7 以降は "---"（列増設）で区切られる
+            if trimmed.len() >= 2 && trimmed.bytes().all(|b| b == b'-') {
                 in_list = true;
             }
             continue;

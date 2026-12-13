@@ -757,6 +757,10 @@ button.ghost.primary {
   letter-spacing: 0.04em;
 }
 
+.ff-badge[hidden] {
+  display: none;
+}
+
 .ff-badge.ok {
   background: rgba(66, 184, 131, 0.16);
   border: 1px solid rgba(66, 184, 131, 0.45);
@@ -767,6 +771,12 @@ button.ghost.primary {
   background: rgba(224, 98, 98, 0.16);
   border: 1px solid rgba(224, 98, 98, 0.45);
   color: var(--status-error);
+}
+
+.ff-badge.pending {
+  background: var(--control);
+  border: 1px solid var(--line);
+  color: var(--fg-dim);
 }
 
 .ff-summary {

@@ -3119,6 +3119,18 @@ File formats:
 ";
     assert!(parse_mp4_muxer(muxers));
 
+    // FFmpeg 7 以降（3 列フラグ・"---" 区切り）でも mp4 出力を検出できること
+    let muxers_v7 = "\
+File formats:
+ D.. = Demuxing supported
+ .E. = Muxing supported
+ ..d = Is a device
+ ---
+  E  matroska        Matroska
+  E  mp4             MP4 (MPEG-4 Part 14)
+";
+    assert!(parse_mp4_muxer(muxers_v7));
+
     let no_mp4 = "\
 File formats:
  --

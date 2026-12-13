@@ -1,4 +1,4 @@
-import { buildCheckViewModel, normalizeFfmpegPath } from "./ffmpeg-format.js";
+import { buildCheckViewModel, matchFfmpegCheck, normalizeFfmpegPath } from "./ffmpeg-format.js";
 import { normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
 import { applyTheme } from "./theme.js";
 
@@ -143,11 +143,22 @@ function renderResult(result) {
 
 /** @param {string} path */
 async function saveFfmpegPath(path, statusText = "保存しました") {
-  settings = { ...settings, ffmpegPath: path };
+  settings = { ...settings, ffmpegPath: path, ffmpegCheck: null };
   emit("settings-changed", settings).catch(() => {});
   try {
-    await invoke("save_settings", { settings: { ffmpegPath: path } });
+    await invoke("save_settings", { settings: { ffmpegPath: path, ffmpegCheck: null } });
     if (statusText) setStatus(statusText);
+  } catch (e) {
+    setStatus(String(e), true);
+  }
+}
+
+/** @param {import("./types.d.ts").FfmpegCheckResult} result */
+async function saveFfmpegCheck(result) {
+  settings = { ...settings, ffmpegCheck: result };
+  emit("settings-changed", settings).catch(() => {});
+  try {
+    await invoke("save_settings", { settings: { ffmpegCheck: result } });
   } catch (e) {
     setStatus(String(e), true);
   }
@@ -168,13 +179,12 @@ async function runCheck(path) {
   syncButtons();
   renderChecking();
 
+  /** @type {import("./types.d.ts").FfmpegCheckResult | null} */
+  let result = null;
   try {
-    const result = await invoke("check_ffmpeg", { path: normalized });
-    if (token !== checkToken) return;
-    renderResult(result);
+    result = await invoke("check_ffmpeg", { path: normalized });
   } catch (e) {
-    if (token !== checkToken) return;
-    renderResult({
+    result = {
       ok: false,
       summary: "確認中にエラーが発生しました",
       error: String(e),
@@ -183,12 +193,14 @@ async function runCheck(path) {
       versionLine: null,
       capabilities: null,
       checkedAt: Date.now(),
-    });
-  } finally {
-    if (token === checkToken) {
-      checking = false;
-      syncButtons();
-    }
+    };
+  }
+  if (token !== checkToken) return;
+  checking = false;
+  renderResult(result);
+  syncButtons();
+  if (normalized === normalizeFfmpegPath(settings.ffmpegPath)) {
+    await saveFfmpegCheck(result);
   }
 }
 
@@ -259,17 +271,26 @@ function applyFfmpegTheme(nextSettings) {
   applyTheme({ ...nextSettings, backgroundOpacity: 100 });
 }
 
+function renderSavedState() {
+  const savedPath = normalizeFfmpegPath(settings.ffmpegPath);
+  pathInput.value = savedPath;
+  const savedCheck = matchFfmpegCheck(savedPath, settings.ffmpegCheck);
+  if (savedCheck) renderResult(savedCheck);
+  else renderEmpty(savedPath.length > 0);
+  syncButtons();
+}
+
 listen("settings-changed", (event) => {
   const next = normalizeSettings(event.payload);
   applyFfmpegTheme(next);
   if (document.hasFocus()) return;
   const prevPath = normalizeFfmpegPath(settings.ffmpegPath);
+  const prevCheckedAt = settings.ffmpegCheck?.checkedAt ?? 0;
   settings = next;
   const nextPath = normalizeFfmpegPath(settings.ffmpegPath);
-  if (nextPath !== prevPath) {
-    pathInput.value = nextPath;
-    renderEmpty(nextPath.length > 0);
-    syncButtons();
+  const nextCheckedAt = settings.ffmpegCheck?.checkedAt ?? 0;
+  if (!checking && (nextPath !== prevPath || nextCheckedAt !== prevCheckedAt)) {
+    renderSavedState();
   }
 });
 
@@ -281,10 +302,7 @@ invoke("load_settings")
   .then((saved) => {
     settings = normalizeSettings(saved);
     applyFfmpegTheme(settings);
-    const savedPath = normalizeFfmpegPath(settings.ffmpegPath);
-    pathInput.value = savedPath;
-    renderEmpty(savedPath.length > 0);
-    syncButtons();
+    renderSavedState();
   })
   .catch((e) => {
     setStatus(String(e), true);

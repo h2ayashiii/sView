@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { createVideoPreview, quantizePreviewTime } from "../src/viewer/video-preview.js";
+import {
+  createVideoPreview,
+  quantizePreviewTime,
+  VIDEO_PREVIEW_DEBOUNCE_MS,
+} from "../src/viewer/video-preview.js";
 
 describe("quantizePreviewTime", () => {
   it("動画の長さに応じて 1〜5 秒刻みへ丸め、末尾直前を超えない", () => {
+    assert.equal(VIDEO_PREVIEW_DEBOUNCE_MS, 200);
     assert.equal(quantizePreviewTime(0, 60), 0);
     assert.equal(quantizePreviewTime(-2, 60), 0);
     assert.equal(quantizePreviewTime(12.9, 60), 12);
@@ -38,11 +43,18 @@ describe("createVideoPreview", () => {
       duration: 60,
       onReady: (u) => seen.push(u),
     });
-    // 未キャッシュ時は即 null が返り、デバウンス後に取得される
+    // 同じ時刻バケット内で動いてもデバウンスをやり直さず、最新のコールバックへ通知する
+    const latest = [];
+    preview.request({
+      path: "/tmp/a.mp4",
+      time: 5.6,
+      duration: 60,
+      onReady: (u) => latest.push(u),
+    });
     assert.deepEqual(seen, [null]);
     await new Promise((r) => setTimeout(r, 30));
     assert.deepEqual(calls, [["video_thumbnail", { path: "/tmp/a.mp4", time: 5 }]]);
-    assert.deepEqual(seen, [null, "blob:thumb-1"]);
+    assert.deepEqual(latest, ["blob:thumb-1"]);
 
     // 同じバケットを cacheOnly で呼ぶと即座にキャッシュ URL が返る
     const cached = [];

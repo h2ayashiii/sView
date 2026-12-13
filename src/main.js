@@ -161,7 +161,7 @@ const seekPreview = createSeekPreview({
 
 const videoPreview = createVideoPreview({
   invoke,
-  isEnabled: () => showingVideo && hasFfmpegConfigured(),
+  isEnabled: () => showingVideo && settings.videoSeekPreview && hasFfmpegConfigured(),
 });
 
 // ---- zoom / pan state ----
@@ -1399,6 +1399,7 @@ const TIP_THUMB_MIN_WINDOW_HEIGHT = 220;
 // 音量つまみは今の音量を出す。
 let volumeHover = false;
 let videoTipToken = 0;
+let lastVideoTipClientX = 0;
 
 function showVideoTip(text, clientX, anchor) {
   videoTipToken++;
@@ -1418,12 +1419,18 @@ function hideVideoTip() {
 
 function showVideoSeekTip(clientX, { cacheOnly = false } = {}) {
   if (!Number.isFinite(video.duration) || !(video.duration > 0)) return;
+  lastVideoTipClientX = clientX;
   const time = rangeRatioAt(vbSeek, clientX) * video.duration;
   vbTipLabel.textContent = formatSeekTipText(time, videoChapters);
   vbTip.hidden = false;
   positionBarTip(vbTip, clientX, vbSeek);
   const path = showingVideo ? images[index] : null;
-  if (!path || !hasFfmpegConfigured() || window.innerHeight <= TIP_THUMB_MIN_WINDOW_HEIGHT) {
+  const allowThumb =
+    path &&
+    settings.videoSeekPreview &&
+    hasFfmpegConfigured() &&
+    window.innerHeight > TIP_THUMB_MIN_WINDOW_HEIGHT;
+  if (!allowThumb) {
     videoTipToken++;
     videoPreview.cancel();
     clearTipImg(vbTipImg);
@@ -1439,20 +1446,20 @@ function showVideoSeekTip(clientX, { cacheOnly = false } = {}) {
       if (token !== videoTipToken || vbTip.hidden) return;
       if (!url) {
         clearTipImg(vbTipImg);
-        positionBarTip(vbTip, clientX, vbSeek);
+        positionBarTip(vbTip, lastVideoTipClientX, vbSeek);
         return;
       }
       const sameReady =
         vbTipImg.getAttribute("src") === url && vbTipImg.complete && vbTipImg.naturalWidth > 0;
       if (sameReady) {
         vbTipImg.hidden = false;
-        positionBarTip(vbTip, clientX, vbSeek);
+        positionBarTip(vbTip, lastVideoTipClientX, vbSeek);
         return;
       }
       vbTipImg.onload = () => {
         if (token !== videoTipToken || vbTip.hidden) return;
         vbTipImg.hidden = false;
-        positionBarTip(vbTip, clientX, vbSeek);
+        positionBarTip(vbTip, lastVideoTipClientX, vbSeek);
       };
       vbTipImg.onerror = () => {
         if (token !== videoTipToken) return;
@@ -2793,9 +2800,14 @@ window.addEventListener("resize", hideContextMenu);
 listen("settings-changed", (event) => {
   const previousMode = settings.windowSizeMode;
   const previousBinding = settings.bookBinding;
+  const previousFfmpeg = settings.ffmpegPath;
   settings = normalizeSettings(event.payload);
   settingsReady = true;
   applySettings();
+  if (!settings.videoSeekPreview || settings.ffmpegPath !== previousFfmpeg) {
+    videoPreview.clear();
+    clearTipImg(vbTipImg);
+  }
   if (showingBook && settings.bookBinding !== previousBinding) show();
   // ウィンドウのサイズの設定を切り替えたら、その設定の枠（「自由に変更」の 1 つ /
   // 「メディアに合わせる」の表示中の種類）の大きさ・位置へ戻し、縦横比を合わせ直す

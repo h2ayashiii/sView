@@ -152,3 +152,39 @@ export function buildCheckViewModel(result) {
     rows,
   };
 }
+
+/**
+ * 保存済みの確認結果が指定パスに対応しているならそのオブジェクトを返す（不一致なら null）
+ * @param {string} ffmpegPath
+ * @param {import("./types.d.ts").FfmpegCheckResult | null | undefined} ffmpegCheck
+ * @returns {import("./types.d.ts").FfmpegCheckResult | null}
+ */
+export function matchFfmpegCheck(ffmpegPath, ffmpegCheck) {
+  const path = normalizeFfmpegPath(ffmpegPath);
+  if (!path || !ffmpegCheck || typeof ffmpegCheck !== "object") return null;
+  return normalizeFfmpegPath(ffmpegCheck.path) === path ? ffmpegCheck : null;
+}
+
+/**
+ * 設定ウィンドウに表示する FFmpeg 連携の簡易ステータスを返す（未設定時は null）
+ * @param {string} ffmpegPath
+ * @param {import("./types.d.ts").FfmpegCheckResult | null | undefined} ffmpegCheck
+ * @returns {{ status: "ok" | "error" | "pending", label: string, title: string } | null}
+ */
+export function ffmpegStatusBadge(ffmpegPath, ffmpegCheck) {
+  const path = normalizeFfmpegPath(ffmpegPath);
+  if (!path) return null;
+  const matched = matchFfmpegCheck(path, ffmpegCheck);
+  if (matched?.ok) {
+    const ver = matched.version ? ` (${matched.version})` : "";
+    return { status: "ok", label: "連携済み", title: `FFmpeg 連携済み${ver}: ${path}` };
+  }
+  if (matched) {
+    return {
+      status: "error",
+      label: "エラー",
+      title: matched.summary ? `${matched.summary}: ${path}` : path,
+    };
+  }
+  return { status: "pending", label: "未確認", title: `パス設定済み（未確認）: ${path}` };
+}

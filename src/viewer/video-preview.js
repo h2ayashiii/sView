@@ -4,7 +4,8 @@
 
 import { toBytes } from "./media-types.js";
 
-export const VIDEO_PREVIEW_DEBOUNCE_MS = 100;
+// シークバーを一瞬横切っただけでは FFmpeg を起動しないよう 200ms の待ち時間を置く
+export const VIDEO_PREVIEW_DEBOUNCE_MS = 200;
 export const VIDEO_PREVIEW_CACHE_MAX = 40;
 
 /**
@@ -49,6 +50,10 @@ export function createVideoPreview({
   const inflight = new Map();
   let timer = null;
   let requestToken = 0;
+  /** @type {string | null} */
+  let pendingKey = null;
+  /** @type {((url: string | null) => void) | null} */
+  let pendingOnReady = null;
 
   function touchCache(key, url) {
     if (cache.has(key)) cache.delete(key);
@@ -100,10 +105,8 @@ export function createVideoPreview({
    * }} params
    */
   function request({ path, time, duration, cacheOnly = false, onReady }) {
-    clearTimeout(timer);
-    timer = null;
-    const token = ++requestToken;
     if (!path || !isEnabled()) {
+      cancel();
       onReady(null);
       return;
     }
@@ -111,26 +114,43 @@ export function createVideoPreview({
     const key = `${path}\0${bucket}`;
     const cached = cache.get(key);
     if (cached) {
+      cancel();
       touchCache(key, cached);
       onReady(cached);
       return;
     }
     if (cacheOnly) {
+      cancel();
       onReady(null);
       return;
     }
+    // 同じ時刻バケット内でカーソルがわずかに動いたときはデバウンス待ちをリセットしない
+    if (timer !== null && pendingKey === key) {
+      pendingOnReady = onReady;
+      return;
+    }
+    clearTimeout(timer);
+    timer = null;
+    const token = ++requestToken;
+    pendingKey = key;
+    pendingOnReady = onReady;
     onReady(null);
     timer = setTimeout(async () => {
       timer = null;
       const url = await fetchThumb(path, bucket);
       if (token !== requestToken) return;
-      if (url) onReady(url);
+      const cb = pendingOnReady;
+      pendingKey = null;
+      pendingOnReady = null;
+      if (url && cb) cb(url);
     }, debounceMs);
   }
 
   function cancel() {
     clearTimeout(timer);
     timer = null;
+    pendingKey = null;
+    pendingOnReady = null;
     requestToken++;
   }
 

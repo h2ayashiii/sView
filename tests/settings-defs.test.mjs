@@ -98,11 +98,14 @@ describe("settings-defs", () => {
     assert.equal(item.action, "openFfmpeg");
   });
 
-  it("ffmpegPath の既定値は空文字で、保存済みの値はそのまま引き継ぐ", () => {
+  it("ffmpegPath / ffmpegCheck と videoSeekPreview の既定値を確認する", () => {
     assert.equal(SETTINGS_DEFAULTS.ffmpegPath, "");
+    assert.equal(SETTINGS_DEFAULTS.ffmpegCheck, null);
+    assert.equal(SETTINGS_DEFAULTS.videoSeekPreview, true);
     assert.equal(
       normalizeSettings({ ffmpegPath: "/opt/homebrew/bin/ffmpeg" }).ffmpegPath,
       "/opt/homebrew/bin/ffmpeg"
     );
+    assert.equal(normalizeSettings({ videoSeekPreview: false }).videoSeekPreview, false);
   });
 });

@@ -16,6 +16,7 @@ export interface Settings {
   startupZoom: string;
   videoAutoplay: boolean;
   videoEnd: string;
+  videoSeekPreview: boolean;
   audioAutoplay: boolean;
   audioEnd: string;
   videoVolume: number;
@@ -24,6 +25,7 @@ export interface Settings {
   audioMuted: boolean;
   bookBinding: string;
   ffmpegPath: string;
+  ffmpegCheck: FfmpegCheckResult | null;
   [key: string]: unknown;
 }
 

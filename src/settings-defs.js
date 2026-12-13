@@ -170,6 +170,15 @@ export const SETTINGS_SECTIONS = [
         ],
         default: "next",
       },
+      {
+        key: "videoSeekPreview",
+        label: "シークバーにサムネイルを表示する",
+        hint:
+          "FFmpeg 連携が有効なとき、動画のシークバーにカーソルを合わせるとその位置のプレビューを出します。" +
+          "オフにすると時刻（とチャプター名）だけを表示します",
+        type: "toggle",
+        default: true,
+      },
     ],
   },
   associationSection("video"),
@@ -289,6 +298,7 @@ export const SETTINGS_SECTIONS = [
 // videoMuted / audioMuted: 消音状態。動画と音楽で別々に持ち、M キーや消音ボタンで変える。
 // bookBinding: 本モードの綴じ方（"left": 左開き / "right": 右開き）。右クリックメニューで変える。
 // ffmpegPath: ユーザーが指定した FFmpeg 実行ファイルのパス（未指定なら空文字）。FFmpeg 連携ウィンドウで変える
+// ffmpegCheck: 直近の FFmpeg 確認結果（未確認・連携解除時は null）。再起動後も状態を引き継ぐ
 export const HIDDEN_DEFAULTS = {
   videoVolume: 100,
   audioVolume: 100,
@@ -296,6 +306,7 @@ export const HIDDEN_DEFAULTS = {
   audioMuted: false,
   bookBinding: "left",
   ffmpegPath: "",
+  ffmpegCheck: null,
 };
 
 // type: "action" の行はボタンだけで、保存する値を持たない（default がない）。
