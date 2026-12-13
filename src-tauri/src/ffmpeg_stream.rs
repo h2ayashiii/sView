@@ -171,7 +171,7 @@ impl StreamControl {
 }
 
 /// `ffmpeg -hide_banner -nostdin -i <path>` から抽出した動画メタ情報
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ProbedMedia {
     pub(crate) duration: Option<f64>,
     pub(crate) has_video: bool,
