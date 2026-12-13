@@ -541,14 +541,6 @@ body {
   white-space: nowrap;
 }
 
-/* ウィンドウの高さが小さいときはサムネイルを省き、番号とファイル名だけ出す */
-@media (max-height: 220px) {
-  #ib-tip-thumbs,
-  #vb-tip-img {
-    display: none;
-  }
-}
-
 /* 動画シークバーの吹き出し（#ib-tip と同じ構造: サムネイル + コンパクトな時刻/チャプター名） */
 #vb-tip {
   width: max-content;
@@ -590,6 +582,14 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ウィンドウの高さが小さいときはサムネイルを省き、文字だけ出す */
+@media (max-height: 220px) {
+  #ib-tip-thumbs,
+  #vb-tip-img {
+    display: none;
+  }
 }
 
 #vb-chapters {

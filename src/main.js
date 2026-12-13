@@ -1208,7 +1208,7 @@ video.addEventListener("durationchange", renderChapterMarkers);
 // ---- 音声の切り替え（副音声） ----
 function currentAudioTrackList() {
   const native = audioTrackList(showingVideo, mkvPlayer, video);
-  if (native && native.length > 0) return native;
+  if (native?.length) return native;
   if (showingVideo && !mkvPlayer && ffmpegAudioTracks.length > 1) {
     const defIdx = ffmpegAudioTracks.findIndex((t) => t.default);
     const active = defIdx >= 0 ? defIdx : 0;
