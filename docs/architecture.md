@@ -18,7 +18,9 @@ sView/
 │   │   ├── media-types.js   # 対応拡張子・MIME・パス/時間/色のユーティリティ
 │   │   ├── archive-cache.js # 書庫内画像の遅延ロード・LRU blob キャッシュ
 │   │   ├── audio-tracks.js  # 音声トラックの一覧・選択・ラベル生成
-│   │   ├── subtitles.js     # MKV 字幕の読み込み・VTTCue 表示・メニュー項目生成
+│   │   ├── subtitles.js     # MKV / FFmpeg オンデマンド字幕の読み込み・VTTCue 表示・メニュー項目生成
+│   │   ├── chapters.js      # 動画チャプターの判定・シークバー目盛り計算・メニュー項目生成
+│   │   ├── video-preview.js # FFmpeg による動画シークバーのサムネイルプレビュー取得・LRU キャッシュ
 │   │   ├── tooltips.js      # スライダーの塗り分け・吹き出し位置計算
 │   │   ├── wheel.js         # ホイール操作の軸固定・感度しきい値・音量調整
 │   │   ├── delete-confirm.js # 削除確認ダイアログ
@@ -49,7 +51,8 @@ sView/
 │   │   ├── listing.rs       # フォルダ/書庫の一覧作成・ゴミ箱への移動（trash）
 │   │   ├── audio.rs         # 音楽のタグとアートワークの読み取り（lofty）
 │   │   ├── ffmpeg.rs        # FFmpeg 連携ウィンドウの表示と実行ファイルの生存・種別・バージョン・対応機能確認
-│   │   ├── ffmpeg_stream.rs # 外部 FFmpeg による非対応動画コーデックの fMP4 リアルタイム変換・HW エンコーダキャッシュ
+│   │   ├── ffmpeg_stream.rs # 外部 FFmpeg による非対応動画・音声の fMP4 リアルタイム変換（映像 copy 優先）・HW エンコーダキャッシュ
+│   │   ├── ffmpeg_media.rs  # 外部 FFmpeg による動画メタデータ（チャプター・音声・字幕一覧）・オンデマンド WebVTT 字幕・シークサムネイル取得
 │   │   ├── info/            # ファイルの情報（画像の解像度・Exif / 動画のトラック / 音楽の形式とタグ）・情報ウィンドウ
 │   │   ├── watcher.rs       # フォルダの変更監視（notify）
 │   │   ├── window.rs        # ウィンドウの大きさ・位置の保存（window.json）・縦横比維持・ドラッグ制御

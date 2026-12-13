@@ -244,11 +244,20 @@ pub(crate) fn collect_media_info(
 /// ファイルのヘッダを読むので async にして、メインスレッドを止めない
 #[tauri::command(async)]
 pub(crate) fn media_info(
+    app: AppHandle,
     path: String,
     entry: Option<String>,
     cache: State<ArchiveCache>,
 ) -> Result<MediaInfo, String> {
-    collect_media_info(&PathBuf::from(path), entry.as_deref(), &cache)
+    let target = PathBuf::from(path);
+    let mut info = collect_media_info(&target, entry.as_deref(), &cache)?;
+    if entry.is_none()
+        && info.kind == Some(MediaKind::Video)
+        && let Some(chapters) = crate::ffmpeg_media::info_chapter_section(&app, &target)
+    {
+        info.sections.push(chapters);
+    }
+    Ok(info)
 }
 
 // ---- 情報ウィンドウ ----

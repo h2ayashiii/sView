@@ -128,6 +128,25 @@ export interface FfmpegCheckResult {
   checkedAt: number;
 }
 
+export interface VideoChapter {
+  start: number;
+  end: number;
+  title: string;
+}
+
+export interface VideoSubtitleMeta {
+  index: number;
+  name: string;
+  language: string;
+  codec: string;
+}
+
+export interface VideoMetadata {
+  chapters: VideoChapter[];
+  audioTracks: RemuxAudioTrack[];
+  subtitleTracks: VideoSubtitleMeta[];
+}
+
 export type RawBytes = ArrayBuffer | Uint8Array | number[];
 
 export interface TauriCommandMap {
@@ -253,8 +272,20 @@ export interface TauriCommandMap {
     result: MkvOpened;
   };
   ffmpeg_open: {
-    args: { path: string; audio: number | null };
+    args: { path: string; audio: number | null; videoCopy?: boolean | null };
     result: MkvOpened;
+  };
+  video_metadata: {
+    args: { path: string };
+    result: VideoMetadata;
+  };
+  video_subtitle_cues: {
+    args: { path: string; streamIndex: number };
+    result: SubtitleCue[];
+  };
+  video_thumbnail: {
+    args: { path: string; time: number };
+    result: RawBytes;
   };
   mkv_init: {
     args: { id: number };

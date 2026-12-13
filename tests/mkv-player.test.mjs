@@ -302,12 +302,64 @@ describe("MkvPlayer", () => {
       await player.open(null);
       assert.equal(calls.length, 1);
       assert.equal(calls[0][0], "ffmpeg_open");
-      assert.deepEqual(calls[0][1], { path: "/tmp/sample.mkv", audio: null });
+      assert.deepEqual(calls[0][1], { path: "/tmp/sample.mkv", audio: null, videoCopy: false });
       assert.equal(player.id, 9);
       assert.equal(player.info.transcoded, true);
       assert.equal(player.aheadSeconds(), 6);
       assert.equal(player.audioTracks.length, 1);
       assert.equal(player.audioTracks[0].disabled, false);
+    } finally {
+      delete globalThis.window;
+      if (prevMediaSource === undefined) delete globalThis.MediaSource;
+      else globalThis.MediaSource = prevMediaSource;
+    }
+  });
+
+  it("canFfmpegAudio が true のときは非対応音声も選択可にし、既定音声が非対応なら onAudioFallback を呼ぶ", async () => {
+    const prevMediaSource = globalThis.MediaSource;
+    globalThis.MediaSource = /** @type {any} */ ({
+      isTypeSupported: (mime) => mime === 'video/mp4; codecs="avc1.64001F"',
+    });
+    const fallbacks = [];
+    globalThis.window = /** @type {any} */ ({
+      __TAURI__: {
+        core: {
+          invoke(cmd) {
+            if (cmd === "mkv_open") {
+              return Promise.resolve({
+                id: 11,
+                videoCodec: "avc1.64001F",
+                audioCodec: null,
+                separateAudio: false,
+                duration: 60,
+                audioTracks: [
+                  {
+                    name: "日本語",
+                    language: "jpn",
+                    codec: "AC3",
+                    codecString: null,
+                    default: true,
+                  },
+                ],
+                audio: 0,
+                transcoded: false,
+                canTranscode: false,
+              });
+            }
+            return Promise.resolve();
+          },
+        },
+      },
+    });
+    try {
+      const player = new MkvPlayer({}, "/tmp/sample.mkv", {
+        canFfmpegAudio: true,
+        onAudioFallback: (idx) => fallbacks.push(idx),
+      });
+      await player.open(null);
+      assert.deepEqual(fallbacks, [0]);
+      assert.equal(player.audioTracks[0].disabled, false);
+      assert.equal(player.audioTracks[0].needsFfmpeg, true);
     } finally {
       delete globalThis.window;
       if (prevMediaSource === undefined) delete globalThis.MediaSource;

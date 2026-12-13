@@ -158,12 +158,19 @@ pub(crate) fn ffmpeg_open(
     window: tauri::Window,
     path: String,
     audio: Option<i64>,
+    video_copy: Option<bool>,
 ) -> Result<MkvOpened, String> {
     let ffmpeg_path = crate::ffmpeg::configured_ffmpeg_path(&app)
         .ok_or_else(|| "FFmpeg のパスが設定されていません".to_string())?;
     let streams = app.state::<MkvStreams>();
     let cache = app.state::<FfmpegEncoderCache>();
-    let (stream, mut opened) = FfmpegStream::open(&ffmpeg_path, &cache, Path::new(&path), audio)?;
+    let (stream, mut opened) = FfmpegStream::open(
+        &ffmpeg_path,
+        &cache,
+        Path::new(&path),
+        audio,
+        video_copy.unwrap_or(false),
+    )?;
     opened.id = NEXT_MKV_ID.fetch_add(1, AtomicOrdering::Relaxed);
     let control = stream.control();
     let entry = (

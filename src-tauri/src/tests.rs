@@ -3527,7 +3527,7 @@ fn ffmpeg_stream_open_fallback_seek_and_cancel() {
     fs::write(&dummy_video, b"dummy").unwrap();
 
     let cache = FfmpegEncoderCache::new();
-    let (mut stream, opened) = FfmpegStream::open(&fake_ffmpeg, &cache, &dummy_video, None)
+    let (mut stream, opened) = FfmpegStream::open(&fake_ffmpeg, &cache, &dummy_video, None, false)
         .expect("フォールバックで開けるはず");
     assert_eq!(opened.video_codec, "avc1.4D401F");
     assert_eq!(opened.audio_codec, None);
@@ -3565,4 +3565,101 @@ fn ffmpeg_stream_open_fallback_seek_and_cancel() {
 
     drop(stream);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffmpeg_args_video_copy_skips_reencode_flags() {
+    use crate::ffmpeg_stream::build_ffmpeg_args;
+    let args = build_ffmpeg_args(Path::new("/tmp/movie.mp4"), 10.0, "copy", Some((1, "aac")));
+    assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+    assert!(args.windows(2).any(|w| w == ["-map", "0:a:1"]));
+    assert!(args.windows(2).any(|w| w == ["-c:a", "aac"]));
+    assert!(
+        !args
+            .iter()
+            .any(|a| a == "-pix_fmt" || a == "-vf" || a == "-g")
+    );
+}
+
+#[test]
+fn ffmpeg_media_parses_chapters_audio_and_text_subtitles() {
+    use crate::ffmpeg_media::{
+        format_chapter_time, is_text_subtitle_codec, parse_video_metadata, parse_vtt_timestamp,
+        parse_webvtt,
+    };
+
+    let stderr = "\
+Input #0, matroska,webm, from 'sample.mkv':
+  Duration: 01:02:03.50, start: 0.000000, bitrate: 1500 kb/s
+  Chapters:
+    Chapter #0:0: start 0.000000, end 90.000000
+      Metadata:
+        title           : オープニング
+    Chapter #0:1: start 90.000000, end 1200.500000
+      Metadata:
+        title           : 本編
+    Chapter #0:2: start 1200.500000, end 1500.000000
+  Stream #0:0: Video: hevc (Main 10), yuv420p10le, 1920x1080
+  Stream #0:1(jpn): Audio: ac3, 48000 Hz, 5.1, fltp (default)
+    Metadata:
+      title           : 日本語 5.1ch
+  Stream #0:2(eng): Audio: aac (LC), 48000 Hz, stereo, fltp
+  Stream #0:3(jpn): Subtitle: subrip (default)
+    Metadata:
+      title           : 日本語字幕
+  Stream #0:4(eng): Subtitle: hdmv_pgs_subtitle
+  Stream #0:5(eng): Subtitle: mov_text
+";
+
+    let meta = parse_video_metadata(stderr);
+    assert_eq!(meta.chapters.len(), 3);
+    assert_eq!(meta.chapters[0].title, "オープニング");
+    assert!((meta.chapters[0].start - 0.0).abs() < 1e-6);
+    assert_eq!(meta.chapters[1].title, "本編");
+    assert!((meta.chapters[1].start - 90.0).abs() < 1e-6);
+    assert_eq!(meta.chapters[2].title, "");
+
+    assert_eq!(meta.audio_tracks.len(), 2);
+    assert_eq!(meta.audio_tracks[0].name.as_deref(), Some("日本語 5.1ch"));
+    assert_eq!(meta.audio_tracks[0].language.as_deref(), Some("jpn"));
+    assert!(meta.audio_tracks[0].default);
+    assert_eq!(meta.audio_tracks[1].language.as_deref(), Some("eng"));
+
+    // 画像字幕（hdmv_pgs_subtitle）は除外され、テキスト字幕のみ残る
+    assert_eq!(meta.subtitles.len(), 2);
+    assert_eq!(meta.subtitles[0].index, 0);
+    assert_eq!(meta.subtitles[0].name.as_deref(), Some("日本語字幕"));
+    assert_eq!(meta.subtitles[0].codec, "subrip");
+    assert!(meta.subtitles[0].default);
+    assert_eq!(meta.subtitles[1].index, 2);
+    assert_eq!(meta.subtitles[1].codec, "mov_text");
+
+    assert!(is_text_subtitle_codec("subrip"));
+    assert!(is_text_subtitle_codec("ass"));
+    assert!(is_text_subtitle_codec("mov_text"));
+    assert!(!is_text_subtitle_codec("hdmv_pgs_subtitle"));
+    assert!(!is_text_subtitle_codec("dvd_subtitle"));
+
+    assert_eq!(format_chapter_time(0.0), "0:00");
+    assert_eq!(format_chapter_time(90.0), "1:30");
+    assert_eq!(format_chapter_time(3723.0), "1:02:03");
+
+    assert!((parse_vtt_timestamp("00:01:02.500").unwrap() - 62.5).abs() < 1e-6);
+    assert!((parse_vtt_timestamp("02:03.250").unwrap() - 123.25).abs() < 1e-6);
+
+    let vtt = "\u{feff}WEBVTT\n\n\
+1\n\
+00:00:01.000 --> 00:00:03.500 align:center\n\
+<b>こんにちは</b>\n\
+2行目\n\n\
+NOTE コメント行\n\n\
+00:05.000 --> 00:07.250\n\
+&lt;テスト&gt; &amp; OK\n";
+    let cues = parse_webvtt(vtt);
+    assert_eq!(cues.len(), 2);
+    assert!((cues[0].start - 1.0).abs() < 1e-6);
+    assert!((cues[0].end - 3.5).abs() < 1e-6);
+    assert_eq!(cues[0].text, "こんにちは\n2行目");
+    assert!((cues[1].start - 5.0).abs() < 1e-6);
+    assert_eq!(cues[1].text, "<テスト> & OK");
 }

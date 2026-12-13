@@ -2,6 +2,7 @@ mod archive;
 mod assoc;
 mod audio;
 mod ffmpeg;
+mod ffmpeg_media;
 mod ffmpeg_stream;
 mod info;
 mod listing;
@@ -406,6 +407,9 @@ pub fn run() {
             settings::open_shortcuts_window,
             ffmpeg::open_ffmpeg_window,
             ffmpeg::check_ffmpeg,
+            ffmpeg_media::video_metadata,
+            ffmpeg_media::video_subtitle_cues,
+            ffmpeg_media::video_thumbnail,
             logging::reveal_in_file_manager,
             logging::open_log_folder,
             window::fit_window_to_image,

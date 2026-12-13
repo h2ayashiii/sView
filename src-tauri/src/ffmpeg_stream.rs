@@ -376,54 +376,58 @@ pub(crate) fn build_ffmpeg_args(
     args.push("-sn".to_string());
     args.push("-dn".to_string());
 
-    // 映像エンコーダ設定
+    // 映像エンコーダ設定（"copy" のときは無変換で音声だけ変換する軽量モード）
     args.push("-c:v".to_string());
     args.push(video_encoder.to_string());
-    match video_encoder {
-        "h264_videotoolbox" => {
-            args.extend(["-realtime", "true", "-b:v", "8M", "-maxrate", "12M"].map(String::from));
+    if video_encoder != "copy" {
+        match video_encoder {
+            "h264_videotoolbox" => {
+                args.extend(
+                    ["-realtime", "true", "-b:v", "8M", "-maxrate", "12M"].map(String::from),
+                );
+            }
+            "h264_nvenc" => {
+                args.extend(
+                    ["-preset", "fast", "-rc", "vbr", "-cq", "23", "-b:v", "0"].map(String::from),
+                );
+            }
+            "h264_qsv" => {
+                args.extend(["-preset", "veryfast", "-global_quality", "23"].map(String::from));
+            }
+            "h264_amf" => {
+                args.extend(["-quality", "speed"].map(String::from));
+            }
+            "h264_mf" => {
+                args.extend(["-rate_control", "quality", "-quality", "75"].map(String::from));
+            }
+            "libx264" => {
+                args.extend(
+                    ["-preset", "veryfast", "-crf", "23", "-tune", "zerolatency"].map(String::from),
+                );
+            }
+            "libopenh264" => {
+                args.extend(["-b:v", "6M"].map(String::from));
+            }
+            _ => {}
         }
-        "h264_nvenc" => {
-            args.extend(
-                ["-preset", "fast", "-rc", "vbr", "-cq", "23", "-b:v", "0"].map(String::from),
-            );
+
+        // 10bit / 4:4:4 素材でも HW エンコーダおよび WebView で確実に再生できるよう 8bit 4:2:0 に揃える
+        args.push("-pix_fmt".to_string());
+        args.push("yuv420p".to_string());
+
+        // 奇数解像度の動画のみ 2 の倍数へ丸める（偶数解像度ではフィルタを通さず負荷を避ける）
+        if odd_size {
+            args.push("-vf".to_string());
+            args.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
         }
-        "h264_qsv" => {
-            args.extend(["-preset", "veryfast", "-global_quality", "23"].map(String::from));
-        }
-        "h264_amf" => {
-            args.extend(["-quality", "speed"].map(String::from));
-        }
-        "h264_mf" => {
-            args.extend(["-rate_control", "quality", "-quality", "75"].map(String::from));
-        }
-        "libx264" => {
-            args.extend(
-                ["-preset", "veryfast", "-crf", "23", "-tune", "zerolatency"].map(String::from),
-            );
-        }
-        "libopenh264" => {
-            args.extend(["-b:v", "6M"].map(String::from));
-        }
-        _ => {}
+
+        // 約 1 秒ごとのキーフレーム（起動・シーク応答を速くし、1 断片あたりのメモリを抑える）
+        let gop = fps.map(|f| (f.round() as u32).clamp(24, 60)).unwrap_or(30);
+        args.push("-g".to_string());
+        args.push(gop.to_string());
+        args.push("-bf".to_string());
+        args.push("0".to_string());
     }
-
-    // 10bit / 4:4:4 素材でも HW エンコーダおよび WebView で確実に再生できるよう 8bit 4:2:0 に揃える
-    args.push("-pix_fmt".to_string());
-    args.push("yuv420p".to_string());
-
-    // 奇数解像度の動画のみ 2 の倍数へ丸める（偶数解像度ではフィルタを通さず負荷を避ける）
-    if odd_size {
-        args.push("-vf".to_string());
-        args.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
-    }
-
-    // 約 1 秒ごとのキーフレーム（起動・シーク応答を速くし、1 断片あたりのメモリを抑える）
-    let gop = fps.map(|f| (f.round() as u32).clamp(24, 60)).unwrap_or(30);
-    args.push("-g".to_string());
-    args.push(gop.to_string());
-    args.push("-bf".to_string());
-    args.push("0".to_string());
 
     // 音声エンコーダ設定（多チャンネルはステレオへ揃えて WebView 互換性を保つ）
     if let (Some(_), Some(a_enc)) = (audio_index, audio_encoder) {
@@ -627,6 +631,28 @@ pub(crate) fn parse_moov_info(moov_box: &[u8]) -> MoovInfo {
                                                 }
                                             }
                                         }
+                                    } else if &ekind == b"hvc1" || &ekind == b"hev1" {
+                                        video_codec = Some("hvc1.1.6.L120.B0".to_string());
+                                        if ebody.len() > 78 {
+                                            for (xkind, xbody) in iter_child_boxes(&ebody[78..]) {
+                                                if &xkind == b"hvcC" && xbody.len() >= 13 {
+                                                    let profile = xbody[1] & 0x1F;
+                                                    let tier = if xbody[1] & 0x20 != 0 {
+                                                        'H'
+                                                    } else {
+                                                        'L'
+                                                    };
+                                                    let level = xbody[12];
+                                                    video_codec = Some(format!(
+                                                        "hvc1.{profile}.4.{tier}{level}.B0"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    } else if &ekind == b"vp09" {
+                                        video_codec = Some("vp09.00.10.08".to_string());
+                                    } else if &ekind == b"av01" {
+                                        video_codec = Some("av01.0.04M.08".to_string());
                                     } else if &ekind == b"mp4a" {
                                         has_audio = true;
                                     }
@@ -792,12 +818,13 @@ pub(crate) struct FfmpegStream {
 }
 
 impl FfmpegStream {
-    /// 外部 FFmpeg で動画を開き、最適なエンコーダ（HW 優先 → CPU フォールバック）でストリームを始める
+    /// 外部 FFmpeg で動画を開き、最適なエンコーダ（video_copy 時は無変換優先 → HW → CPU）で始める
     pub(crate) fn open(
         ffmpeg_path: &Path,
         cache: &FfmpegEncoderCache,
         input_path: &Path,
         audio: Option<i64>,
+        video_copy: bool,
     ) -> Result<(Self, MkvOpened), String> {
         if let Err((summary, detail)) = validate_ffmpeg_path(ffmpeg_path) {
             return Err(format!("FFmpeg を使えません（{summary}）: {detail}"));
@@ -807,7 +834,7 @@ impl FfmpegStream {
         if !profile.has_mp4_muxer {
             return Err("指定された FFmpeg は MP4 出力に対応していません".to_string());
         }
-        if profile.video_candidates.is_empty() {
+        if !video_copy && profile.video_candidates.is_empty() {
             return Err("指定された FFmpeg に H.264 映像エンコーダが含まれていません".to_string());
         }
 
@@ -818,8 +845,11 @@ impl FfmpegStream {
             profile.audio_encoder.as_deref(),
         );
 
-        // キャッシュ済みの動作確認エンコーダを先頭にし、残りの候補へ順にフォールバックする
+        // video_copy 時は映像無変換を先頭にし、失敗すれば通常の HW/CPU 変換へフォールバックする
         let mut candidates = Vec::new();
+        if video_copy {
+            candidates.push("copy".to_string());
+        }
         if let Some(working) = &profile.working_video_encoder
             && profile.video_candidates.iter().any(|c| c == working)
         {
@@ -853,7 +883,10 @@ impl FfmpegStream {
 
             match stream.start_and_verify() {
                 Ok(moov_info) => {
-                    cache.remember_working_video_encoder(ffmpeg_path, &encoder);
+                    let copied = encoder == "copy";
+                    if !copied {
+                        cache.remember_working_video_encoder(ffmpeg_path, &encoder);
+                    }
                     let audio_label = selected_audio
                         .map(|i| i.to_string())
                         .unwrap_or_else(|| "none".to_string());
@@ -873,8 +906,8 @@ impl FfmpegStream {
                         duration: probed.duration,
                         audio_tracks: probed.audio_tracks,
                         audio: selected_audio,
-                        transcoded: true,
-                        can_transcode: false,
+                        transcoded: !copied,
+                        can_transcode: copied && !profile.video_candidates.is_empty(),
                     };
                     return Ok((stream, opened));
                 }
