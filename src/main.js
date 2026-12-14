@@ -469,11 +469,21 @@ function onArtworkReady(run) {
   else artwork.addEventListener("load", run, { once: true });
 }
 
-// 動画は再生前に大きさ（メタデータ）だけ先に分かる
-function onVideoReady(run) {
-  if (video.readyState >= HTMLMediaElement.HAVE_METADATA) run();
-  else video.addEventListener("loadedmetadata", run, { once: true });
+// 動画の実寸（videoWidth / videoHeight）が確定したときにウィンドウを合わせる。
+// macOS の WKWebView（特に MSE 再生や FFmpeg フォールバック）では loadedmetadata の
+// 時点でまだ 0×0 のままだったり、後から resize イベントで解像度が確定したりするため、
+// loadedmetadata と resize の両方で拾う
+let lastFittedVideo = "";
+
+function fitVideoIfReady() {
+  if (!showingVideo || !video.videoWidth || !video.videoHeight) return;
+  const key = `${showToken}:${video.videoWidth}x${video.videoHeight}`;
+  if (key === lastFittedVideo) return;
+  lastFittedVideo = key;
+  fitWindowToImage();
 }
+video.addEventListener("loadedmetadata", fitVideoIfReady);
+video.addEventListener("resize", fitVideoIfReady);
 
 function fitsToImage() {
   return settings.windowSizeMode === "image";
@@ -608,9 +618,7 @@ async function show() {
       setArtwork(null);
       loadSubtitles(images[index], token);
       loadVideoMetadata(images[index], token);
-      onVideoReady(() => {
-        if (token === showToken) fitWindowToImage();
-      });
+      fitVideoIfReady();
     }
     preloadNeighbors();
     return;
@@ -882,6 +890,7 @@ function mediaLoop() {
 // src を外して読み込み直すと、WebView はファイルを手放す
 // （Windows では再生中のファイルをゴミ箱へ送れないことがあるため）
 function unloadVideo() {
+  lastFittedVideo = "";
   clearSubtitles();
   clearVideoMetadata();
   videoPreview.clear();
@@ -2583,10 +2592,20 @@ appWindow.listen("tauri://drag-drop", (event) => {
 
 // ---- startup ----
 // macOS の Dock / Finder からの "Opened" イベント（このウィンドウに割り当てられたファイル）。
-// 同じファイルは get_startup_file にも預けられているので、二重に開かないよう取り除いておく
+// 同じファイルは get_startup_file にも預けられているので、二重に開かないよう取り除いておく。
+// 設定を読み終える前に届いた場合は覚えておき、読み込み後に開く（読み込み前だと
+// windowSizeMode が既定の "free" のままになり、縦横比合わせが走らない）
+/** @type {string | null} */
+let pendingOpenFile = null;
+
 appWindow.listen("open-file", (event) => {
   invoke("get_startup_file").catch(() => {});
-  openPath(event.payload);
+  const path = /** @type {string} */ (event.payload);
+  if (!settingsReady) {
+    pendingOpenFile = path;
+    return;
+  }
+  openPath(path);
 });
 
 // CLI 引数 / 関連付け起動（Windows）、または起動前に届いた macOS の Opened。
@@ -2825,5 +2844,11 @@ invoke("load_settings")
   .catch(() => applySettings())
   .finally(() => {
     settingsReady = true;
-    openStartupFile();
+    if (pendingOpenFile) {
+      const path = pendingOpenFile;
+      pendingOpenFile = null;
+      openPath(path);
+    } else {
+      openStartupFile();
+    }
   });

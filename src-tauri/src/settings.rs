@@ -112,8 +112,7 @@ pub(crate) fn build_settings_window(app: &AppHandle) -> Result<(), String> {
         WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
             .title("sView の設定")
             .inner_size(470.0, 560.0)
-            .min_inner_size(380.0, 300.0)
-            .resizable(true)
+            .resizable(false)
             .decorations(false)
             .transparent(true)
             .center();

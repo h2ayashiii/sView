@@ -297,7 +297,7 @@ pub(crate) mod mac_sizing {
     use tauri::{AppHandle, LogicalSize, Manager, PhysicalSize, WebviewWindow};
 
     use crate::state::{AspectLock, LiveResize};
-    use crate::window::{NO_LIMIT, sized_to_aspect, sizing_area};
+    use crate::window::{NO_LIMIT, round_logical_size, sized_to_aspect, sizing_area};
 
     /// 引っ張り始めたカーソルが、ウィンドウの辺からこれ以内なら、その辺を引っ張っているとみなす
     /// （論理ピクセル）。左右・上下の両方の辺に近ければ角
@@ -403,14 +403,14 @@ pub(crate) mod mac_sizing {
         }
         let extra = state.extra;
         let area = sizing_area(horizontal, vertical, now, ratio, extra);
-        let (width, height) = sized_to_aspect(ratio, extra, area, NO_LIMIT);
+        let (width, height) = round_logical_size(sized_to_aspect(ratio, extra, area, NO_LIMIT));
         // 続く Resized をドラッグ後の基準に使えるよう、ここで決めた大きさを覚えておく
         let fixed: PhysicalSize<u32> =
             LogicalSize::new(width, height).to_physical(window.backingScaleFactor());
         state.last = fixed;
         state.reported = fixed;
         state.area = width * height;
-        NSSize::new(width + border_w, height + border_h)
+        NSSize::new((width + border_w).round(), (height + border_h).round())
     }
 
     /// 端・角を引っ張っている最中か（その間の Resized は keep_aspect_on_resize で直さない）。

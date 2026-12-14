@@ -639,6 +639,58 @@ fn sized_to_aspect_grows_to_the_minimum_size() {
 }
 
 #[test]
+fn round_logical_size_returns_integer_points_and_is_stable_at_minimum() {
+    for (w, h) in [
+        (1920.0, 1080.0),
+        (2560.0, 1080.0),
+        (1080.0, 1920.0),
+        (3.0, 4.0),
+    ] {
+        let ratio = w / h;
+        let min_size = round_logical_size(sized_to_aspect(ratio, (0.0, 0.0), 1.0, NO_LIMIT));
+        assert!(min_size.0.fract().abs() < 1e-9);
+        assert!(min_size.1.fract().abs() < 1e-9);
+        assert!(min_size.0 >= MIN_WINDOW_SIZE.0);
+        assert!(min_size.1 >= MIN_WINDOW_SIZE.1);
+
+        // 最小サイズ付近で右下角をさらに縮め続けても、返る整数サイズが変わらない（不動点）
+        let area = sizing_area(
+            true,
+            true,
+            LogicalSize::new(min_size.0, min_size.1),
+            ratio,
+            (0.0, 0.0),
+        );
+        let next = round_logical_size(sized_to_aspect(ratio, (0.0, 0.0), area, NO_LIMIT));
+        assert!((next.0 - min_size.0).abs() < 1e-9);
+        assert!((next.1 - min_size.1).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn auxiliary_windows_are_not_resizable() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = fs::read_to_string(manifest_dir.join("tauri.conf.json")).unwrap();
+    let conf: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let windows = conf["app"]["windows"].as_array().unwrap();
+    for win in windows {
+        let label = win["label"].as_str().unwrap();
+        let resizable = win["resizable"].as_bool().unwrap();
+        if label == crate::MAIN_LABEL {
+            assert!(
+                resizable,
+                "main ウィンドウはリサイズ可能である必要があります"
+            );
+        } else {
+            assert!(
+                !resizable,
+                "補助ウィンドウ「{label}」はサイズ固定（resizable: false）にします"
+            );
+        }
+    }
+}
+
+#[test]
 fn merge_settings_overwrites_only_the_given_keys() {
     use serde_json::json;
     // ほかのプロセスで変えた項目（backgroundOpacity）は残し、渡した項目だけを書き換える
