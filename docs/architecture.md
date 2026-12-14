@@ -79,7 +79,6 @@ sView/
 │   ├── release-notes/       # タグ名と同じ .md を置くとリリースノートに使われる
 │   └── ISSUE_TEMPLATE/      # 不具合報告のテンプレート
 ├── biome.json               # JS / CSS / JSON の Lint・フォーマット設定（Biome）
-├── CHANGELOG.md             # 変更履歴
 ├── AGENTS.md                # AI エージェント向けの指示
 ├── .agents/rules/           # AI エージェント向けの実装メモ（話題別。該当ファイルを触るときだけ読み込まれる）
 ├── LICENSE                  # Commons Clause + MIT
