@@ -28,6 +28,8 @@ function defaultMakeThumbnail(srcUrl, maxPx = THUMB_MAX_PX) {
       const w = image.naturalWidth;
       const h = image.naturalHeight;
       if (!w || !h) {
+        image.onload = null;
+        image.onerror = null;
         reject(new Error("サムネイルのサイズを取得できません"));
         return;
       }
@@ -39,6 +41,10 @@ function defaultMakeThumbnail(srcUrl, maxPx = THUMB_MAX_PX) {
       canvas.height = th;
       const ctx = canvas.getContext("2d");
       if (!ctx) {
+        canvas.width = 0;
+        canvas.height = 0;
+        image.onload = null;
+        image.onerror = null;
         reject(new Error("サムネイルを描画できません"));
         return;
       }
@@ -46,8 +52,14 @@ function defaultMakeThumbnail(srcUrl, maxPx = THUMB_MAX_PX) {
       ctx.fillStyle = "#141418";
       ctx.fillRect(0, 0, tw, th);
       ctx.drawImage(image, 0, 0, tw, th);
+      image.onload = null;
+      image.onerror = null;
+      image.src = "";
       canvas.toBlob(
         (blob) => {
+          // WebKit 等で canvas の GPU テクスチャが GC まで残るのを防ぐ
+          canvas.width = 0;
+          canvas.height = 0;
           if (!blob) {
             reject(new Error("サムネイルを生成できません"));
             return;
@@ -58,7 +70,11 @@ function defaultMakeThumbnail(srcUrl, maxPx = THUMB_MAX_PX) {
         0.82
       );
     };
-    image.onerror = () => reject(new Error("サムネイルの読み込みに失敗しました"));
+    image.onerror = () => {
+      image.onload = null;
+      image.onerror = null;
+      reject(new Error("サムネイルの読み込みに失敗しました"));
+    };
     image.src = srcUrl;
   });
 }

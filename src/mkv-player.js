@@ -46,7 +46,10 @@ export class MkvPlayer {
     this.reading = false;
     this.readCanceled = false;
     this.wakeUp = null;
-    this.onEvent = () => this.notify();
+    this.onEvent = () => {
+      if (this.eof && this.seekTarget === null) return;
+      this.notify();
+    };
     this.onSeeking = () => {
       const t = this.video.currentTime;
       if (this.nudgeTarget !== null && Math.abs(t - this.nudgeTarget) < 0.05) {
@@ -290,7 +293,7 @@ export class MkvPlayer {
           continue;
         }
         if (this.eof || this.bufferedAhead() >= this.aheadSeconds()) {
-          await this.idle();
+          await this.idle(this.eof || !!this.video.paused);
           continue;
         }
         this.reading = true;
@@ -528,13 +531,22 @@ export class MkvPlayer {
     }
   }
 
-  // 何か起きる（再生が進む・シークする）か、しばらくたつまで待つ
-  /** @returns {Promise<void>} */
-  idle() {
+  // 何か起きる（再生が進む・シークする）か、しばらくたつまで待つ。
+  // EOF 後や一時停止中で先読みが足りている間は定期タイマーを張らず、イベント通知まで完全に眠る
+  /**
+   * @param {boolean} [waitOnly]
+   * @returns {Promise<void>}
+   */
+  idle(waitOnly = false) {
     return new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(), MKV_IDLE_MS);
+      const timer = waitOnly
+        ? null
+        : setTimeout(() => {
+            this.wakeUp = null;
+            resolve();
+          }, MKV_IDLE_MS);
       this.wakeUp = () => {
-        clearTimeout(timer);
+        if (timer !== null) clearTimeout(timer);
         resolve();
       };
     });
