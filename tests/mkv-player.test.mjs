@@ -369,4 +369,24 @@ describe("MkvPlayer", () => {
       else globalThis.MediaSource = prevMediaSource;
     }
   });
+
+  it("EOF 後は timeupdate 相当の onEvent で不要な起床を行わず、waitOnly の idle は通知で起きる", async () => {
+    const player = new MkvPlayer({ currentTime: 10, paused: true }, "/tmp/sample.mkv");
+    player.eof = true;
+
+    let woke = false;
+    const waiting = player.idle(true).then(() => {
+      woke = true;
+    });
+
+    // EOF 後に seekTarget が無ければ onEvent では起きない
+    player.onEvent();
+    await Promise.resolve();
+    assert.equal(woke, false);
+
+    // シークや destroy の通知では即座に起きる
+    player.notify();
+    await waiting;
+    assert.equal(woke, true);
+  });
 });

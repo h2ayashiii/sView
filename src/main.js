@@ -22,10 +22,10 @@ import {
   VIDEO_EXT_FILTER,
 } from "./viewer/media-types.js";
 import {
+  createVideoSeeker,
   DEFAULT_PLAYBACK_RATE,
   formatPlaybackRate,
   isDefaultPlaybackRate,
-  nextFrameTime,
   playbackRateMenuItem,
   stepPlaybackRate,
 } from "./viewer/playback.js";
@@ -366,12 +366,20 @@ function showError(message) {
   showToast(message, "error");
 }
 
+let lastWindowTitle = "sView";
+
+function syncWindowTitle(title) {
+  if (title === lastWindowTitle) return;
+  lastWindowTitle = title;
+  appWindow.setTitle(title).catch(() => {});
+}
+
 function updateChrome() {
   if (index < 0 || !images.length) {
     app.classList.add("no-image");
     filenameEl.textContent = "";
     counterEl.textContent = "";
-    appWindow.setTitle("sView").catch(() => {});
+    syncWindowTitle("sView");
     return;
   }
   app.classList.remove("no-image");
@@ -397,7 +405,8 @@ function updateChrome() {
   vbNext.disabled = index === images.length - 1;
   syncMediaSessionActions();
   syncImageSeek();
-  appWindow.setTitle(`${baseName(images[index])} - sView`).catch(() => {});
+  // スライダーのドラッグ中は IPC 連発を避け、離したタイミングでタイトルを合わせる
+  if (!imageSeekDragging) syncWindowTitle(`${baseName(images[index])} - sView`);
 }
 
 // 一覧の 1 件の表示名。書庫内やサブフォルダまで読んだフォルダでは共通フォルダを除いた相対パス
@@ -407,8 +416,28 @@ function entryLabel(entry) {
     : baseName(entry);
 }
 
+// 読み込み途中の先読み画像。別のページへ移ったときに不要なデコードを中断できるように保持する
+/** @type {Map<string, HTMLImageElement>} */
+const preloadingImages = new Map();
+
+/** @param {Set<string> | null} [keepUrls] */
+function cancelPreloads(keepUrls = null) {
+  for (const [url, el] of preloadingImages) {
+    if (keepUrls?.has(url)) continue;
+    el.onload = null;
+    el.onerror = null;
+    el.src = "";
+    preloadingImages.delete(url);
+  }
+}
+
 function preloadNeighbors() {
-  if (!settings.preload || images.length < 2) return;
+  if (!settings.preload || images.length < 2 || showingMedia) {
+    cancelPreloads();
+    return;
+  }
+  /** @type {Set<string> | null} */
+  const keepUrls = archivePath ? null : new Set();
   // 本モードでは次の見開き（2 枚）と前の見開き（2 枚）
   for (const off of showingBook ? [2, 3, -1, -2] : [1, -1]) {
     // 端で折り返さないので、範囲外は先読みしない
@@ -420,9 +449,23 @@ function preloadNeighbors() {
       // 先読みも 1 件ずつ。失敗しても表示には影響させない
       archiveBlobUrl(images[i]).catch(() => {});
     } else {
-      new Image().src = convertFileSrc(images[i]);
+      const url = convertFileSrc(images[i]);
+      keepUrls.add(url);
+      if (preloadingImages.has(url)) continue;
+      const pre = new Image();
+      pre.decoding = "async";
+      const done = () => {
+        pre.onload = null;
+        pre.onerror = null;
+        if (preloadingImages.get(url) === pre) preloadingImages.delete(url);
+      };
+      pre.onload = done;
+      pre.onerror = done;
+      preloadingImages.set(url, pre);
+      pre.src = url;
     }
   }
+  cancelPreloads(keepUrls);
 }
 
 // 表示中の要素（画像か動画。音楽ならアートワーク、本モードなら見開きの箱）
@@ -458,15 +501,53 @@ function mediaSize() {
 }
 
 // 読み込みが終わってからでないと画像の実寸が分からないので、
-// ウィンドウサイズ合わせと起動時倍率はここでまとめて行う
+// ウィンドウサイズ合わせと起動時倍率はここでまとめて行う。
+// 高速にページ送りしたときに未完了の load リスナーが溜まらないよう 1 件だけ保持する
+/** @type {(() => void) | null} */
+let pendingImageReady = null;
+/** @type {(() => void) | null} */
+let pendingArtworkReady = null;
+
+function clearPendingImageReady() {
+  if (pendingImageReady) {
+    img.removeEventListener("load", pendingImageReady);
+    pendingImageReady = null;
+  }
+}
+
+function clearPendingArtworkReady() {
+  if (pendingArtworkReady) {
+    artwork.removeEventListener("load", pendingArtworkReady);
+    pendingArtworkReady = null;
+  }
+}
+
 function onImageReady(run) {
-  if (img.complete && img.naturalWidth) run();
-  else img.addEventListener("load", run, { once: true });
+  clearPendingImageReady();
+  if (img.complete && img.naturalWidth) {
+    run();
+    return;
+  }
+  const handler = () => {
+    pendingImageReady = null;
+    run();
+  };
+  pendingImageReady = handler;
+  img.addEventListener("load", handler, { once: true });
 }
 
 function onArtworkReady(run) {
-  if (artwork.complete && artwork.naturalWidth) run();
-  else artwork.addEventListener("load", run, { once: true });
+  clearPendingArtworkReady();
+  if (artwork.complete && artwork.naturalWidth) {
+    run();
+    return;
+  }
+  const handler = () => {
+    pendingArtworkReady = null;
+    run();
+  };
+  pendingArtworkReady = handler;
+  artwork.addEventListener("load", handler, { once: true });
 }
 
 // 動画の実寸（videoWidth / videoHeight）が確定したときにウィンドウを合わせる。
@@ -603,6 +684,8 @@ async function show() {
   updateChrome();
   syncInfoWindow();
   if (showingMedia) {
+    clearPendingImageReady();
+    cancelPreloads();
     img.removeAttribute("src");
     releaseBookPages();
     // 音楽どうしの移動ではタグとアートワークが揃ってから 1 回で更新する（空表示のちらつきを防ぐ）
@@ -620,12 +703,13 @@ async function show() {
       loadVideoMetadata(images[index], token);
       fitVideoIfReady();
     }
-    preloadNeighbors();
     return;
   }
   mediaSession.clear();
+  clearPendingArtworkReady();
   setArtwork(null);
   if (showingBook) {
+    clearPendingImageReady();
     await showBook(token);
     if (token === showToken) preloadNeighbors();
     return;
@@ -637,6 +721,8 @@ async function show() {
     img.src = src;
     onImageReady(async () => {
       if (token !== showToken) return;
+      // 表示中の画像の読み込みが終わってから前後を先読みする（高速めくり中の競合・無駄な展開を防ぐ）
+      preloadNeighbors();
       await fitWindowToImage();
       if (token !== showToken) return;
       applyStartupZoom();
@@ -645,7 +731,6 @@ async function show() {
     if (token === showToken) showError(e);
     return;
   }
-  preloadNeighbors();
 }
 
 img.addEventListener("error", () => {
@@ -661,8 +746,13 @@ function imageSettled(el) {
       resolve();
       return;
     }
-    el.addEventListener("load", () => resolve(), { once: true });
-    el.addEventListener("error", () => resolve(), { once: true });
+    const done = () => {
+      el.removeEventListener("load", done);
+      el.removeEventListener("error", done);
+      resolve();
+    };
+    el.addEventListener("load", done, { once: true });
+    el.addEventListener("error", done, { once: true });
   });
 }
 
@@ -887,10 +977,19 @@ function mediaLoop() {
   return mediaEnd() === "repeat";
 }
 
+// 動画・音楽のシーク（コマ送り・相対シーク・シークバー操作）を調停し、
+// video.seeking 中の連続代入によるデコード中断・やり直し（GPU 負荷の急増）を防ぐ
+const videoSeeker = createVideoSeeker({
+  video,
+  canStepFrame: () => showingVideo && (video.paused || video.ended),
+  canSeek: () => showingMedia,
+});
+
 // src を外して読み込み直すと、WebView はファイルを手放す
 // （Windows では再生中のファイルをゴミ箱へ送れないことがあるため）
 function unloadVideo() {
   lastFittedVideo = "";
+  videoSeeker.reset();
   clearSubtitles();
   clearVideoMetadata();
   videoPreview.clear();
@@ -900,11 +999,11 @@ function unloadVideo() {
     mkvPlayer = null;
   }
   resetPlaybackRate();
+  seekDragging = false;
   if (!video.getAttribute("src")) return;
   video.pause();
   video.removeAttribute("src");
   video.load();
-  seekDragging = false;
 }
 
 // 音楽は動画より音が大きいことが多いので、同じ音量つまみの位置でも実際の音量を半分にする
@@ -960,9 +1059,9 @@ function toggleMute() {
   saveSettings(muteKey());
 }
 
-function seekBy(seconds) {
+function seekBy(seconds, repeat = false) {
   if (!showingMedia || !Number.isFinite(video.duration)) return;
-  video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + seconds));
+  if (videoSeeker.seekBy(seconds, repeat) !== null) syncVideoProgress();
   // どこまで動いたかが見えるよう、再生操作を出す
   showChrome();
 }
@@ -986,13 +1085,9 @@ function changePlaybackRate(delta) {
 }
 
 // 一時停止中の動画だけ 1 コマ戻し / 送りする（絵の確認を邪魔しないようクロームは出さない）。
-// キー押しっぱなし時は前のシーク（デコード）が終わるのを待って渋滞を防ぐ
+// video.seeking 中は新しいシークを発行せず、押しっぱなしは間引き・連打は seeked 時にまとめて反映する
 function stepFrame(delta, repeat = false) {
-  if (!showingVideo || (!video.paused && !video.ended)) return;
-  if (repeat && video.seeking) return;
-  const next = nextFrameTime(video.currentTime, video.duration, delta);
-  if (next === null) return;
-  video.currentTime = next;
+  videoSeeker.stepFrame(delta, repeat);
 }
 
 function changeVolumeBy(delta) {
@@ -1017,41 +1112,96 @@ function changeVolumeBy(delta) {
   showChrome();
 }
 
+// 再生操作カードの前回の表示状態（timeupdate のたびに変わらない DOM を書き換えないための差分判定）
+/** @type {boolean | null} */
+let lastVbPaused = null;
+/** @type {boolean | null} */
+let lastVbMuted = null;
+let lastVbVolume = "";
+let lastVbDuration = "";
+let lastVbTime = "";
+let lastVbSeek = "";
+let lastAudioProgress = "";
+
+function syncVideoProgress() {
+  const duration = video.duration;
+  const displayTime = videoSeeker.pendingTime() ?? video.currentTime;
+  const ratio =
+    duration > 0 && Number.isFinite(duration) && Number.isFinite(displayTime)
+      ? Math.min(1, Math.max(0, displayTime / duration))
+      : 0;
+  // 音楽再生時の細い進捗バーはクローム非表示中にも見えるため、音楽のときだけ差分更新する
+  if (showingAudio) {
+    const width = `${(ratio * 100).toFixed(2)}%`;
+    if (width !== lastAudioProgress) {
+      lastAudioProgress = width;
+      audioProgressFill.style.width = width;
+    }
+  }
+  // クロームが隠れている間は #videobar の DOM を触らない（表示される瞬間に同期する）
+  if (!chromeVisible && !chromeEl.contains(document.activeElement)) return;
+  const timeText = formatTime(displayTime);
+  if (timeText !== lastVbTime) {
+    lastVbTime = timeText;
+    vbTime.textContent = timeText;
+  }
+  if (!seekDragging) {
+    const seekVal = String(Math.round(ratio * 1000));
+    if (seekVal !== lastVbSeek) {
+      lastVbSeek = seekVal;
+      vbSeek.value = seekVal;
+      syncRangeFill(vbSeek);
+    }
+  }
+}
+
 function syncVideoBar() {
   const paused = video.paused || video.ended;
-  videobar.classList.toggle("paused", paused);
-  vbPlay.title = paused ? "再生 (Space)" : "一時停止 (Space)";
-  vbPlay.setAttribute("aria-label", paused ? "再生" : "一時停止");
+  if (paused !== lastVbPaused) {
+    lastVbPaused = paused;
+    videobar.classList.toggle("paused", paused);
+    vbPlay.title = paused ? "再生 (Space)" : "一時停止 (Space)";
+    vbPlay.setAttribute("aria-label", paused ? "再生" : "一時停止");
+  }
   const muted = video.muted || video.volume === 0;
-  videobar.classList.toggle("muted", muted);
-  vbMute.title = muted ? "消音を解除 (M)" : "消音 (M)";
-  vbMute.setAttribute("aria-label", muted ? "消音を解除" : "消音");
-  vbVolume.value = String(Math.round(getVolume() * 100));
-  syncRangeFill(vbVolume);
-  const duration = video.duration;
-  vbDuration.textContent = formatTime(duration);
-  vbTime.textContent = formatTime(video.currentTime);
+  if (muted !== lastVbMuted) {
+    lastVbMuted = muted;
+    videobar.classList.toggle("muted", muted);
+    vbMute.title = muted ? "消音を解除 (M)" : "消音 (M)";
+    vbMute.setAttribute("aria-label", muted ? "消音を解除" : "消音");
+  }
+  const volVal = String(Math.round(getVolume() * 100));
+  if (volVal !== lastVbVolume) {
+    lastVbVolume = volVal;
+    vbVolume.value = volVal;
+    syncRangeFill(vbVolume);
+  }
+  const durationText = formatTime(video.duration);
+  if (durationText !== lastVbDuration) {
+    lastVbDuration = durationText;
+    vbDuration.textContent = durationText;
+  }
   const showRate = showingMedia && !isDefaultPlaybackRate(video.playbackRate);
   if (vbRate.hidden !== !showRate) vbRate.hidden = !showRate;
   if (showRate) {
     const rateText = formatPlaybackRate(video.playbackRate);
     if (vbRate.textContent !== rateText) vbRate.textContent = rateText;
   }
-  const ratio = duration > 0 && Number.isFinite(duration) ? video.currentTime / duration : 0;
-  if (!seekDragging) vbSeek.value = String(Math.round(ratio * 1000));
-  syncRangeFill(vbSeek);
-  audioProgressFill.style.width = `${ratio * 100}%`;
+  syncVideoProgress();
 }
 
-for (const input of [vbSeek, vbVolume]) {
-  input.addEventListener("input", () => syncRangeFill(input));
-}
+video.addEventListener("timeupdate", syncVideoProgress);
+video.addEventListener("seeked", () => {
+  videoSeeker.onSeeked();
+  syncVideoProgress();
+});
+video.addEventListener("play", () => videoSeeker.clearPendingFrameSteps());
+video.addEventListener("emptied", () => videoSeeker.reset());
 
 for (const type of [
   "play",
   "pause",
   "ended",
-  "timeupdate",
   "durationchange",
   "volumechange",
   "ratechange",
@@ -1071,18 +1221,17 @@ const mediaSession = createMediaSessionController({
   },
   onStop: () => {
     if (!showingMedia) return;
+    videoSeeker.reset();
     video.pause();
     if (Number.isFinite(video.duration)) video.currentTime = 0;
   },
   onPrev: () => stepMediaFromSession(-1),
   onNext: () => stepMediaFromSession(1),
   onSeekBy: (seconds) => {
-    if (!showingMedia || !Number.isFinite(video.duration)) return;
-    video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + seconds));
+    if (videoSeeker.seekBy(seconds, false) !== null) syncVideoProgress();
   },
   onSeekTo: (time) => {
-    if (!showingMedia || !Number.isFinite(video.duration)) return;
-    video.currentTime = Math.min(video.duration, Math.max(0, time));
+    if (videoSeeker.seekTo(time) !== null) syncVideoProgress();
   },
 });
 
@@ -1172,8 +1321,11 @@ let videoChapters = [];
 let ffmpegAudioTracks = [];
 
 function renderChapterMarkers() {
+  if (!showingVideo || videoChapters.length === 0) {
+    if (vbChapters.childElementCount > 0) vbChapters.replaceChildren();
+    return;
+  }
   vbChapters.replaceChildren();
-  if (!showingVideo || videoChapters.length === 0) return;
   const ratios = chapterMarkerRatios(videoChapters, video.duration);
   for (const r of ratios) {
     const mark = document.createElement("span");
@@ -1191,8 +1343,9 @@ function clearVideoMetadata() {
 
 function jumpToChapter(start) {
   if (!showingVideo || !Number.isFinite(start)) return;
+  videoSeeker.reset();
   video.currentTime = Math.max(0, start);
-  syncVideoBar();
+  syncVideoProgress();
 }
 
 // FFmpeg が設定されているときだけ、非同期で 1 回ヘッダを読んでチャプター・音声・字幕一覧を取得する
@@ -1388,18 +1541,41 @@ vbRate.addEventListener("click", () => {
   vbRate.blur();
 });
 
-vbSeek.addEventListener("pointerdown", () => (seekDragging = true));
-vbSeek.addEventListener("input", () => {
-  if (!Number.isFinite(video.duration)) return;
-  video.currentTime = (Number(vbSeek.value) / 1000) * video.duration;
-  vbTime.textContent = formatTime(video.currentTime);
-});
-vbSeek.addEventListener("change", () => {
+function finishVideoSeekDrag() {
+  if (!seekDragging) return;
   seekDragging = false;
   vbSeek.blur();
+  syncVideoProgress();
   // バーの外で離したときは吹き出しも消す
   if (!vbSeek.matches(":hover")) hideVideoTip();
+}
+
+vbSeek.addEventListener("pointerdown", () => (seekDragging = true));
+vbSeek.addEventListener("input", () => {
+  syncRangeFill(vbSeek);
+  lastVbSeek = vbSeek.value;
+  if (!Number.isFinite(video.duration)) return;
+  const target = (Number(vbSeek.value) / 1000) * video.duration;
+  videoSeeker.seekTo(target);
+  const timeText = formatTime(target);
+  if (timeText !== lastVbTime) {
+    lastVbTime = timeText;
+    vbTime.textContent = timeText;
+  }
+  if (showingAudio && video.duration > 0) {
+    const width = `${((target / video.duration) * 100).toFixed(2)}%`;
+    if (width !== lastAudioProgress) {
+      lastAudioProgress = width;
+      audioProgressFill.style.width = width;
+    }
+  }
 });
+vbSeek.addEventListener("change", () => {
+  finishVideoSeekDrag();
+  vbSeek.blur();
+});
+// 値が変わらなかったときは change が届かないため pointerup でも解除する
+window.addEventListener("pointerup", finishVideoSeekDrag);
 
 // ---- シークバー・音量つまみに乗せたときの吹き出し ----
 // style.css の @media (max-height: 220px) と揃える（この高さ以下ではサムネイルを出さない）
@@ -1414,7 +1590,7 @@ function showVideoTip(text, clientX, anchor) {
   videoTipToken++;
   videoPreview.cancel();
   clearTipImg(vbTipImg);
-  vbTipLabel.textContent = text;
+  if (vbTipLabel.textContent !== text) vbTipLabel.textContent = text;
   vbTip.hidden = false;
   positionBarTip(vbTip, clientX, anchor);
 }
@@ -1430,7 +1606,8 @@ function showVideoSeekTip(clientX, { cacheOnly = false } = {}) {
   if (!Number.isFinite(video.duration) || !(video.duration > 0)) return;
   lastVideoTipClientX = clientX;
   const time = rangeRatioAt(vbSeek, clientX) * video.duration;
-  vbTipLabel.textContent = formatSeekTipText(time, videoChapters);
+  const label = formatSeekTipText(time, videoChapters);
+  if (vbTipLabel.textContent !== label) vbTipLabel.textContent = label;
   vbTip.hidden = false;
   positionBarTip(vbTip, clientX, vbSeek);
   const path = showingVideo ? images[index] : null;
@@ -1454,15 +1631,17 @@ function showVideoSeekTip(clientX, { cacheOnly = false } = {}) {
     onReady(url) {
       if (token !== videoTipToken || vbTip.hidden) return;
       if (!url) {
+        const hadImg = !vbTipImg.hidden || vbTipImg.hasAttribute("src");
         clearTipImg(vbTipImg);
-        positionBarTip(vbTip, lastVideoTipClientX, vbSeek);
+        if (hadImg) positionBarTip(vbTip, lastVideoTipClientX, vbSeek);
         return;
       }
       const sameReady =
         vbTipImg.getAttribute("src") === url && vbTipImg.complete && vbTipImg.naturalWidth > 0;
       if (sameReady) {
+        const wasHidden = vbTipImg.hidden;
         vbTipImg.hidden = false;
-        positionBarTip(vbTip, lastVideoTipClientX, vbSeek);
+        if (wasHidden) positionBarTip(vbTip, lastVideoTipClientX, vbSeek);
         return;
       }
       vbTipImg.onload = () => {
@@ -1507,6 +1686,8 @@ video.addEventListener("volumechange", () => {
 });
 
 vbVolume.addEventListener("input", () => {
+  syncRangeFill(vbVolume);
+  lastVbVolume = vbVolume.value;
   setVolume(Number(vbVolume.value) / 100);
   // 音量を上げたら消音も解く（上げても聞こえないのは分かりにくい）
   if (video.volume > 0 && video.muted) {
@@ -1649,7 +1830,8 @@ function applyTipThumbs(urls, token) {
 
 function showImageTip(target, clientX, { cacheOnly = false } = {}) {
   lastTipClientX = clientX;
-  ibTipLabel.textContent = imageSeekLabel(target);
+  const label = imageSeekLabel(target);
+  if (ibTipLabel.textContent !== label) ibTipLabel.textContent = label;
   ibTip.hidden = false;
   // ウィンドウの高さが小さいときはサムネイルを出さないため、読み込み自体をスキップする
   if (window.innerHeight <= TIP_THUMB_MIN_WINDOW_HEIGHT) {
@@ -1715,6 +1897,7 @@ window.addEventListener("pointerup", () => {
   ibSeek.blur();
   // 本モードで偶奇をそろえた分、つまみを表示中の位置に戻す
   syncImageSeek();
+  if (index >= 0 && images.length) syncWindowTitle(`${baseName(images[index])} - sView`);
   if (!ibSeek.matches(":hover")) hideImageTip();
 });
 ibSeek.addEventListener("pointermove", (e) => {
@@ -1739,6 +1922,7 @@ async function openPath(path, opts = {}) {
     });
     if (res.archive !== archivePath) clearBlobCache();
     if ((res.archive ?? null) !== archivePath || (res.dir ?? null) !== folderPath) {
+      cancelPreloads();
       hideImageTip();
       seekPreview.clear();
     }
@@ -1765,6 +1949,9 @@ async function openPath(path, opts = {}) {
 // 表示できる画像が無くなったときに、起動直後と同じ「ドロップ待ち」の姿へ戻す
 function clearView() {
   showToken++;
+  clearPendingImageReady();
+  clearPendingArtworkReady();
+  cancelPreloads();
   hideImageTip();
   seekPreview.clear();
   images = [];
@@ -2082,13 +2269,20 @@ function toggleFullscreen() {
 // マウスを動かしている間だけ出す。同じ場所に置いたままなら
 // CHROME_IDLE_MS 後に消して、マウスを乗せていないときと同じ「画像だけ」の表示に戻す
 const CHROME_IDLE_MS = 3000;
+// 高ポーリングレートのマウス移動ごとに setTimeout を作り直さないための間引き間隔
+const CHROME_REFRESH_MS = 250;
 let chromeTimer = null;
+let chromeVisible = false;
+let chromeShownAt = 0;
 
 function hideChrome() {
   clearTimeout(chromeTimer);
   chromeTimer = null;
+  const hasFocus = chromeEl.contains(document.activeElement);
+  if (!chromeVisible && !hasFocus && vbTip.hidden && ibTip.hidden) return;
+  chromeVisible = false;
   // ボタンをクリックするとフォーカスが残り、:focus-within で出たままになるので外す
-  if (chromeEl.contains(document.activeElement) && document.activeElement instanceof HTMLElement) {
+  if (hasFocus && document.activeElement instanceof HTMLElement) {
     document.activeElement.blur();
   }
   app.classList.remove("chrome-visible");
@@ -2097,10 +2291,22 @@ function hideChrome() {
 }
 
 function showChrome() {
-  app.classList.add("chrome-visible");
+  const now = performance.now();
+  if (!chromeVisible) {
+    chromeVisible = true;
+    app.classList.add("chrome-visible");
+    if (showingMedia) syncVideoProgress();
+  } else if (now - chromeShownAt < CHROME_REFRESH_MS) {
+    return;
+  }
+  chromeShownAt = now;
   clearTimeout(chromeTimer);
   chromeTimer = setTimeout(hideChrome, CHROME_IDLE_MS);
 }
+
+chromeEl.addEventListener("focusin", () => {
+  if (showingMedia) syncVideoProgress();
+});
 
 window.addEventListener("mousemove", showChrome);
 window.addEventListener("mousedown", showChrome);
@@ -2167,10 +2373,10 @@ window.addEventListener("keydown", (e) => {
       toggleMute();
       break;
     case "seekBack":
-      seekBy(-SEEK_STEP_S);
+      seekBy(-SEEK_STEP_S, e.repeat);
       break;
     case "seekForward":
-      seekBy(SEEK_STEP_S);
+      seekBy(SEEK_STEP_S, e.repeat);
       break;
     case "rateDown":
       changePlaybackRate(-1);
