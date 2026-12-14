@@ -9,17 +9,23 @@ export function syncRangeFill(input) {
   const min = Number(input.min);
   const max = Number(input.max);
   const ratio = max > min ? (Number(input.value) - min) / (max - min) : 0;
-  input.style.setProperty("--fill", String(Math.min(1, Math.max(0, ratio))));
+  const fill = String(Math.min(1, Math.max(0, ratio)));
+  if (input.style.getPropertyValue("--fill") !== fill) {
+    input.style.setProperty("--fill", fill);
+  }
 }
 
 // anchor（シークバー / 音量つまみ / 画像の位置のスライダー）のすぐ上、横は clientX に合わせる
-// （吹き出しを入れているカードからははみ出さない）
+// （吹き出しを入れているカードからははみ出さない）。
+// スタイル書き込み前にすべてのレイアウト値を読み取り、途中の強制リフローを避ける
 export function positionBarTip(tip, clientX, anchor) {
   const card = tip.parentElement.getBoundingClientRect();
+  const anchorRect = anchor.getBoundingClientRect();
   const half = tip.offsetWidth / 2;
+  const height = tip.offsetHeight;
   const x = Math.min(card.width - half, Math.max(half, clientX - card.left));
   tip.style.left = `${x}px`;
-  tip.style.top = `${anchor.getBoundingClientRect().top - card.top - tip.offsetHeight - 4}px`;
+  tip.style.top = `${anchorRect.top - card.top - height - 4}px`;
 }
 
 export function showBarTip(tip, text, clientX, anchor) {

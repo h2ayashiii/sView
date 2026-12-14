@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  createVideoSeeker,
   DEFAULT_PLAYBACK_RATE,
   FRAME_STEP_S,
   formatPlaybackRate,
@@ -85,5 +86,157 @@ describe("playback", () => {
 
     standard.action();
     assert.equal(selected, 1);
+  });
+});
+
+function makeFakeVideo(currentTime = 10, duration = 60) {
+  let time = currentTime;
+  const writes = [];
+  return {
+    duration,
+    seeking: false,
+    writes,
+    get currentTime() {
+      return time;
+    },
+    set currentTime(v) {
+      time = v;
+      writes.push(v);
+      this.seeking = true;
+    },
+    finishSeek() {
+      this.seeking = false;
+    },
+  };
+}
+
+describe("createVideoSeeker", () => {
+  it("コマ戻し・コマ送り連打時は seeking 中に割り込まず seeked でまとめて 1 回シークする", () => {
+    const video = makeFakeVideo(10, 60);
+    let paused = true;
+    const seeker = createVideoSeeker({
+      video,
+      canStepFrame: () => paused,
+      canSeek: () => true,
+    });
+
+    // 1 回目は即座に currentTime へ反映される
+    assert.equal(seeker.stepFrame(-1, false), true);
+    assert.equal(video.writes.length, 1);
+    assert.ok(Math.abs(video.currentTime - (10 - FRAME_STEP_S)) < 1e-9);
+
+    // seeking 中の連打（repeat=false）はデコードを中断せず予約にまとめる
+    assert.equal(seeker.stepFrame(-1, false), true);
+    assert.equal(seeker.stepFrame(-1, false), true);
+    assert.equal(video.writes.length, 1);
+
+    // seeking 中の押しっぱなし（repeat=true）は間引く
+    assert.equal(seeker.stepFrame(-1, true), false);
+    assert.equal(video.writes.length, 1);
+
+    // seeked 完了で溜まった 2 コマ分を 1 回のシークで反映する
+    video.finishSeek();
+    assert.equal(seeker.onSeeked(), true);
+    assert.equal(video.writes.length, 2);
+    assert.ok(Math.abs(video.currentTime - (10 - 3 * FRAME_STEP_S)) < 1e-9);
+
+    // 次の seeked では追加シークしない
+    video.finishSeek();
+    assert.equal(seeker.onSeeked(), false);
+    assert.equal(video.writes.length, 2);
+
+    // 再生再開で未処理のコマ送り予約は破棄される
+    assert.equal(seeker.stepFrame(-1, false), true);
+    assert.equal(seeker.stepFrame(-1, false), true);
+    paused = false;
+    seeker.clearPendingFrameSteps();
+    video.finishSeek();
+    assert.equal(seeker.onSeeked(), false);
+  });
+
+  it("連打中に逆方向キーで相殺された場合は余分なシークを発行しない", () => {
+    const video = makeFakeVideo(10, 60);
+    const seeker = createVideoSeeker({
+      video,
+      canStepFrame: () => true,
+      canSeek: () => true,
+    });
+
+    seeker.stepFrame(-1, false);
+    seeker.stepFrame(-1, false);
+    seeker.stepFrame(1, false);
+    assert.equal(video.writes.length, 1);
+
+    video.finishSeek();
+    assert.equal(seeker.onSeeked(), false);
+    assert.equal(video.writes.length, 1);
+  });
+
+  it("相対シーク連打は seeking 中に目標時刻を合算し、押しっぱなしは間引く", () => {
+    const video = makeFakeVideo(10, 60);
+    const seeker = createVideoSeeker({
+      video,
+      canStepFrame: () => true,
+      canSeek: () => true,
+    });
+
+    assert.equal(seeker.seekBy(5, false), 15);
+    assert.equal(video.writes.length, 1);
+
+    // 押しっぱなしはデコード完了まで間引く
+    assert.equal(seeker.seekBy(5, true), null);
+    assert.equal(seeker.pendingTime(), null);
+
+    // 連打・ホイール連続入力は目標時刻を積み上げて seeked 時に 1 回で追従する
+    assert.equal(seeker.seekBy(5, false), 20);
+    assert.equal(seeker.seekBy(5, false), 25);
+    assert.equal(seeker.pendingTime(), 25);
+    assert.equal(video.writes.length, 1);
+
+    video.finishSeek();
+    assert.equal(seeker.onSeeked(), true);
+    assert.equal(video.writes.length, 2);
+    assert.equal(video.currentTime, 25);
+    assert.equal(seeker.pendingTime(), null);
+
+    // 端（0 秒）でさらに戻しても同値シークは発行しない
+    video.finishSeek();
+    video.currentTime = 0;
+    video.finishSeek();
+    const before = video.writes.length;
+    assert.equal(seeker.seekBy(-5, false), 0);
+    assert.equal(video.writes.length, before);
+  });
+
+  it("シークバーのドラッグ中は最新の目標位置だけを保持して seeked 時に反映する", () => {
+    const video = makeFakeVideo(0, 100);
+    const seeker = createVideoSeeker({
+      video,
+      canStepFrame: () => true,
+      canSeek: () => true,
+    });
+
+    assert.equal(seeker.seekTo(20), 20);
+    assert.equal(video.writes.length, 1);
+
+    // ドラッグ中の連続 input はデコードを中断せず最後の値で上書きする
+    assert.equal(seeker.seekTo(35), 35);
+    assert.equal(seeker.seekTo(50), 50);
+    assert.equal(seeker.seekTo(120), 100);
+    assert.equal(seeker.pendingTime(), 100);
+    assert.equal(video.writes.length, 1);
+
+    video.finishSeek();
+    assert.equal(seeker.onSeeked(), true);
+    assert.equal(video.writes.length, 2);
+    assert.equal(video.currentTime, 100);
+
+    // reset で保留中のシークを破棄する
+    seeker.seekTo(10);
+    assert.equal(seeker.pendingTime(), 10);
+    seeker.reset();
+    assert.equal(seeker.pendingTime(), null);
+    video.finishSeek();
+    assert.equal(seeker.onSeeked(), false);
   });
 });
