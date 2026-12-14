@@ -814,6 +814,18 @@ pub(crate) fn sized_to_aspect(
     (cw + ex, cw / aspect + ey)
 }
 
+/// 縦横比に合わせた論理サイズを整数ポイントへ丸める（最小サイズは下回らない）。
+/// macOS の `windowWillResize:toSize:` が小数のまま返すと、右下ドラッグ時の上端固定計算
+/// （`origin.y = NSMaxY - height`）で丸め誤差が積み重なり、最小サイズ付近でウィンドウが
+/// 少しずつ上へずれていくのを防ぐ
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn round_logical_size((width, height): (f64, f64)) -> (f64, f64) {
+    (
+        width.round().max(MIN_WINDOW_SIZE.0),
+        height.round().max(MIN_WINDOW_SIZE.1),
+    )
+}
+
 /// 「画像に合わせる」で、ウィンドウの縦横比を表示中の画像に固定する。
 /// ratio が null のときは解除する（「自由に変更」や、画像を開いていない・読み込み中のとき）。
 /// 解除しても基準の広さは残す。広さを覚えていないときだけ、今のウィンドウの大きさを

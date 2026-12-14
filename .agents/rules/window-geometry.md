@@ -87,7 +87,8 @@ globs: "src-tauri/src/window.rs, src-tauri/src/state.rs, src-tauri/src/platform/
   `windowWillStartLiveResize:` to tao's window-delegate class at runtime (then re-setting the delegate so
   NSWindow re-checks what it responds to). The pulled edges are the edges the cursor was near when the
   live resize started (`LiveResize.edges`), counted only once that axis actually moves from the grab size
-  (`pulled`, sticky for the drag), then `sizing_area`. AppKit also calls `windowWillResize:toSize:` while
+  (`pulled`, sticky for the drag), then `sizing_area`, rounded to integer points (`round_logical_size`) so
+  bottom-right drags at minimum size do not accumulate fractional-height rounding drift upward. AppKit also calls `windowWillResize:toSize:` while
   entering / leaving fullscreen, so `will_resize` passes the size through when the style mask has `FullScreen`,
   and it uses `try_lock` (like `win_sizing`): it can be called from inside a window-state query on the main
   thread. For the same reason `keep_aspect_on_resize` queries the window state (fullscreen first) **before**
