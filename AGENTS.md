@@ -61,7 +61,6 @@ cargo test --manifest-path src-tauri/Cargo.toml natural_sort_orders_numbers_nume
 ## Keep in sync when behaviour changes
 
 - `docs/specs/*.md` (one file per feature, Japanese) — update the matching spec.
-- `CHANGELOG.md` — add user-visible changes under `未リリース`.
 - `src/shortcut-defs.js` — single source of truth for both `main.js` key dispatch and
   `shortcuts.js` display; update it when a key changes.
 - `README.md` is an entry point only; detailed behaviour goes in `docs/`.
