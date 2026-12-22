@@ -16,15 +16,16 @@ use std::sync::Arc;
 const MAX_CACHED_ARCHIVES: usize = 4;
 
 /// 直近に開いた書庫のハンドルを最大 MAX_CACHED_ARCHIVES 件保持する。
-/// 各書庫は個別の Mutex で守るため、展開中に別ウィンドウの書庫アクセスを止めない
+/// `path` と `stamp` をロック外に置くことで、展開中の別ウィンドウのアクセスを
+/// `try_lock` で取りこぼして誤追放することを防ぐ
 pub(crate) struct OpenArchive {
     path: PathBuf,
     /// (更新日時, サイズ) — 書庫が差し替えられていたら開き直すための目印
     stamp: (Option<std::time::SystemTime>, u64),
-    zip: ZipArchive<BufReader<File>>,
+    zip: Mutex<ZipArchive<BufReader<File>>>,
 }
 
-type ArchiveEntry = Arc<Mutex<OpenArchive>>;
+type ArchiveEntry = Arc<OpenArchive>;
 
 pub(crate) struct ArchiveCache(pub(crate) Mutex<VecDeque<ArchiveEntry>>);
 
@@ -49,11 +50,10 @@ pub(crate) fn with_archive<T>(
             .0
             .lock()
             .map_err(|_| "書庫キャッシュを取得できません".to_string())?;
-        if let Some(pos) = entries.iter().position(|entry| {
-            entry
-                .try_lock()
-                .is_ok_and(|a| a.path == path && a.stamp == stamp)
-        }) {
+        if let Some(pos) = entries
+            .iter()
+            .position(|entry| entry.path == path && entry.stamp == stamp)
+        {
             let entry = entries.remove(pos).expect("position in range");
             entries.push_back(entry.clone());
             Some(entry)
@@ -64,37 +64,37 @@ pub(crate) fn with_archive<T>(
 
     if let Some(entry) = existing {
         let mut guard = entry
+            .zip
             .lock()
             .map_err(|_| "書庫キャッシュを取得できません".to_string())?;
-        if guard.path == path && guard.stamp == stamp {
-            return f(&mut guard.zip);
-        }
+        return f(&mut guard);
     }
 
     // 開く処理とセントラルディレクトリの読み取りは全体ロックの外で行う
     let file = File::open(path).map_err(|e| format!("書庫を開けません: {e}"))?;
     let zip =
         ZipArchive::new(BufReader::new(file)).map_err(|e| format!("書庫を読めません: {e}"))?;
-    let entry = Arc::new(Mutex::new(OpenArchive {
+    let entry = Arc::new(OpenArchive {
         path: path.to_path_buf(),
         stamp,
-        zip,
-    }));
+        zip: Mutex::new(zip),
+    });
     {
         let mut entries = cache
             .0
             .lock()
             .map_err(|_| "書庫キャッシュを取得できません".to_string())?;
-        entries.retain(|e| e.try_lock().is_ok_and(|a| a.path != path));
+        entries.retain(|e| e.path != path);
         entries.push_back(entry.clone());
         while entries.len() > MAX_CACHED_ARCHIVES {
             entries.pop_front();
         }
     }
     let mut guard = entry
+        .zip
         .lock()
         .map_err(|_| "書庫キャッシュを取得できません".to_string())?;
-    f(&mut guard.zip)
+    f(&mut guard)
 }
 
 /// 展開時の初期確保サイズの上限（ヘッダの申告サイズをそのまま確保して巨大メモリを掴まない）

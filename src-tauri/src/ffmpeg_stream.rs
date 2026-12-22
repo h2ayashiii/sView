@@ -760,9 +760,10 @@ pub(crate) fn shift_moof_tfdt(moof_box: &mut Vec<u8>, timescales: &[(u32, u32)],
             let new_moof = moof_box.len() as u64;
             moof_box[8..16].copy_from_slice(&new_moof.to_be_bytes());
         }
-        // moof のバイト長が増えたぶん、各 traf 内の trun.data_offset を増やす
+        // moof のバイト長が増えたぶん、moof 先頭基準の traf 内の trun.data_offset を増やす
         let delta_off = total_growth as i32;
         let mut p = hdr_len;
+        let mut traf_index = 0usize;
         while p.checked_add(8).is_some_and(|e| e <= moof_box.len()) {
             let size = u32::from_be_bytes([
                 moof_box[p],
@@ -780,6 +781,7 @@ pub(crate) fn shift_moof_tfdt(moof_box: &mut Vec<u8>, timescales: &[(u32, u32)],
                 break;
             }
             if &kind == b"traf" {
+                let mut base_is_moof = traf_index == 0;
                 let mut q = p + 8;
                 let traf_end = p + size;
                 while q.checked_add(8).is_some_and(|e| e <= traf_end) {
@@ -798,26 +800,77 @@ pub(crate) fn shift_moof_tfdt(moof_box: &mut Vec<u8>, timescales: &[(u32, u32)],
                     if csize < 8 || q.checked_add(csize).is_none_or(|e| e > traf_end) {
                         break;
                     }
-                    if &ckind == b"trun" && csize >= 20 {
-                        let flags = u32::from_be_bytes([
+                    if &ckind == b"tfhd" && csize >= 16 {
+                        let tf_flags = u32::from_be_bytes([
                             0,
                             moof_box[q + 9],
                             moof_box[q + 10],
                             moof_box[q + 11],
                         ]);
-                        if flags & 0x01 != 0 {
-                            let cur = i32::from_be_bytes([
-                                moof_box[q + 16],
-                                moof_box[q + 17],
-                                moof_box[q + 18],
-                                moof_box[q + 19],
-                            ]);
-                            let updated = cur.saturating_add(delta_off);
-                            moof_box[q + 16..q + 20].copy_from_slice(&updated.to_be_bytes());
+                        if tf_flags & 0x00_0001 != 0 {
+                            base_is_moof = false;
+                            // 明示的な base_data_offset が同じファイル内を指す場合は moof 伸長分だけずらす
+                            if csize >= 24 {
+                                let cur = u64::from_be_bytes([
+                                    moof_box[q + 16],
+                                    moof_box[q + 17],
+                                    moof_box[q + 18],
+                                    moof_box[q + 19],
+                                    moof_box[q + 20],
+                                    moof_box[q + 21],
+                                    moof_box[q + 22],
+                                    moof_box[q + 23],
+                                ]);
+                                let updated = cur.saturating_add(total_growth as u64);
+                                moof_box[q + 16..q + 24].copy_from_slice(&updated.to_be_bytes());
+                            }
+                        } else if tf_flags & 0x02_0000 != 0 {
+                            base_is_moof = true;
                         }
+                        break;
                     }
                     q += csize;
                 }
+                if base_is_moof {
+                    let mut q = p + 8;
+                    while q.checked_add(8).is_some_and(|e| e <= traf_end) {
+                        let csize = u32::from_be_bytes([
+                            moof_box[q],
+                            moof_box[q + 1],
+                            moof_box[q + 2],
+                            moof_box[q + 3],
+                        ]) as usize;
+                        let ckind = [
+                            moof_box[q + 4],
+                            moof_box[q + 5],
+                            moof_box[q + 6],
+                            moof_box[q + 7],
+                        ];
+                        if csize < 8 || q.checked_add(csize).is_none_or(|e| e > traf_end) {
+                            break;
+                        }
+                        if &ckind == b"trun" && csize >= 20 {
+                            let flags = u32::from_be_bytes([
+                                0,
+                                moof_box[q + 9],
+                                moof_box[q + 10],
+                                moof_box[q + 11],
+                            ]);
+                            if flags & 0x01 != 0 {
+                                let cur = i32::from_be_bytes([
+                                    moof_box[q + 16],
+                                    moof_box[q + 17],
+                                    moof_box[q + 18],
+                                    moof_box[q + 19],
+                                ]);
+                                let updated = cur.saturating_add(delta_off);
+                                moof_box[q + 16..q + 20].copy_from_slice(&updated.to_be_bytes());
+                            }
+                        }
+                        q += csize;
+                    }
+                }
+                traf_index += 1;
             }
             p += size;
         }
@@ -953,7 +1006,7 @@ pub(crate) struct FfmpegStream {
     timescales: Vec<(u32, u32)>,
     base_offset_sec: f64,
     reader: Option<BufReader<ChildStdout>>,
-    stderr_tail: Arc<Mutex<String>>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
     /// 起動直後に先行読み取りした最初の 1 断片（HW エンコーダの実動作確認を兼ねる）
     pending_fragment: Option<Vec<u8>>,
     eof: bool,
@@ -1018,7 +1071,7 @@ impl FfmpegStream {
                 timescales: Vec::new(),
                 base_offset_sec: 0.0,
                 reader: None,
-                stderr_tail: Arc::new(Mutex::new(String::new())),
+                stderr_tail: Arc::new(Mutex::new(Vec::new())),
                 pending_fragment: None,
                 eof: false,
             };
@@ -1198,23 +1251,21 @@ impl FfmpegStream {
             .take()
             .ok_or_else(|| "FFmpeg の出力パイプを開けませんでした".to_string())?;
         let stderr_pipe = child.stderr.take();
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let stderr_tail = Arc::new(Mutex::new(Vec::with_capacity(STDERR_TAIL_BYTES)));
         self.stderr_tail = stderr_tail.clone();
         if let Some(mut err_reader) = stderr_pipe {
             thread::spawn(move || {
                 let mut buf = [0u8; 1024];
-                let mut acc = Vec::new();
                 while let Ok(n) = err_reader.read(&mut buf) {
                     if n == 0 {
                         break;
                     }
-                    acc.extend_from_slice(&buf[..n]);
-                    if acc.len() > STDERR_TAIL_BYTES {
-                        let drop_len = acc.len() - STDERR_TAIL_BYTES;
-                        acc.drain(..drop_len);
-                    }
                     if let Ok(mut guard) = stderr_tail.lock() {
-                        *guard = String::from_utf8_lossy(&acc).trim().to_string();
+                        guard.extend_from_slice(&buf[..n]);
+                        if guard.len() > STDERR_TAIL_BYTES {
+                            let drop_len = guard.len() - STDERR_TAIL_BYTES;
+                            guard.drain(..drop_len);
+                        }
                     }
                 }
             });
@@ -1306,7 +1357,8 @@ impl FfmpegStream {
         if let Ok(guard) = self.stderr_tail.lock()
             && !guard.is_empty()
         {
-            let last_line = guard.lines().rev().map(str::trim).find(|l| !l.is_empty());
+            let text = String::from_utf8_lossy(&guard);
+            let last_line = text.lines().rev().map(str::trim).find(|l| !l.is_empty());
             if let Some(line) = last_line {
                 return format!("{fallback} ({line})");
             }

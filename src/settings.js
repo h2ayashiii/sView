@@ -86,8 +86,23 @@ async function persist(changes) {
 
 let pendingPersist = {};
 let persistTimer = null;
+let pendingLiveEmit = {};
+let liveEmitFrame = null;
+
+function flushLiveEmit() {
+  if (liveEmitFrame !== null) {
+    cancelAnimationFrame(liveEmitFrame);
+    liveEmitFrame = null;
+  }
+  const keys = Object.keys(pendingLiveEmit);
+  if (!keys.length) return;
+  const changes = pendingLiveEmit;
+  pendingLiveEmit = {};
+  emit("settings-changed", { source: ownLabel, changes }).catch(() => {});
+}
 
 function flushPersist() {
+  flushLiveEmit();
   if (persistTimer !== null) {
     clearTimeout(persistTimer);
     persistTimer = null;
@@ -109,8 +124,11 @@ function update(key, value, live = false) {
   settings[key] = value;
   applySettingsTheme();
   if (live) {
-    // ドラッグ中は見た目だけ即座に反映し、ディスク保存はまとめて行う
-    emit("settings-changed", { source: ownLabel, changes: { [key]: value } }).catch(() => {});
+    // ドラッグ中は描画フレーム単位にまとめて通知し、ディスク保存はデバウンスして行う
+    pendingLiveEmit[key] = value;
+    if (liveEmitFrame === null) {
+      liveEmitFrame = requestAnimationFrame(flushLiveEmit);
+    }
     pendingPersist[key] = value;
     clearTimeout(persistTimer);
     persistTimer = setTimeout(flushPersist, 200);

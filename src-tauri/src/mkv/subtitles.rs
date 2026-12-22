@@ -161,7 +161,8 @@ pub(crate) fn escape_cue_text(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// SRT 用のエスケープ。`<i>` / `<b>` / `<u>` と閉じタグだけを残し、他の `<` `>` `&` は文字参照にする
+/// SRT 用のエスケープ。`<i>` / `<b>` / `<u>` と閉じタグだけを残し、`<font ...>` / `</font>` は外し、
+/// 他の `<` `>` `&` は文字参照にする
 fn escape_srt_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -179,6 +180,11 @@ fn escape_srt_text(text: &str) -> String {
             i += tag.len();
             continue;
         }
+        // WebVTT 非対応の <font ...> / </font> はタグ文字列が画面に出ないよう外す
+        if let Some(end) = strip_font_tag(rest) {
+            i += end;
+            continue;
+        }
         let ch = rest.chars().next().expect("non-empty");
         match ch {
             '&' => out.push_str("&amp;"),
@@ -189,6 +195,32 @@ fn escape_srt_text(text: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// 先頭が `<font ...>` または `</font>` ならそのバイト長を返す（改行や入れ子の `<` は含まない）
+fn strip_font_tag(rest: &str) -> Option<usize> {
+    if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("</font>") {
+        return Some(7);
+    }
+    if rest.len() >= 6 && rest[..5].eq_ignore_ascii_case("<font") {
+        let next = rest.as_bytes()[5];
+        if next == b'>' {
+            return Some(6);
+        }
+        if next.is_ascii_whitespace() {
+            let mut j = 6;
+            for b in rest[6..].bytes() {
+                if b == b'>' {
+                    return Some(j + 1);
+                }
+                if b == b'<' || b == b'\n' || b == b'\r' {
+                    return None;
+                }
+                j += 1;
+            }
+        }
+    }
+    None
 }
 
 /// ブロックの中身から表示する文字を取り出す（空なら None）

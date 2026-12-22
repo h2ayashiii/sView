@@ -1002,7 +1002,30 @@ fn parse_moof_samples(
                 audio_budget.saturating_sub(audio.len())
             };
             if remaining == 0 {
-                break;
+                if tr_flags & 0x0004 != 0 {
+                    tp += 4;
+                }
+                for _ in 0..count {
+                    if tr_flags & 0x0100 != 0 {
+                        tp += 4;
+                    }
+                    let sz = if tr_flags & 0x0200 != 0 {
+                        let Some(v) = read_u32(trun, tp) else { break };
+                        tp += 4;
+                        v
+                    } else {
+                        default_size
+                    };
+                    if tr_flags & 0x0400 != 0 {
+                        tp += 4;
+                    }
+                    if tr_flags & 0x0800 != 0 {
+                        tp += 4;
+                    }
+                    cur_off = cur_off.saturating_add(sz as u64);
+                }
+                prev_trun_end = cur_off;
+                continue;
             }
             let count = (count as usize).min(remaining);
             let first_flags = if tr_flags & 0x0004 != 0 {
