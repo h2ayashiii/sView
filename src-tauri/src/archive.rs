@@ -24,7 +24,9 @@ pub(crate) struct OpenArchive {
     zip: ZipArchive<BufReader<File>>,
 }
 
-pub(crate) struct ArchiveCache(pub(crate) Mutex<VecDeque<Arc<Mutex<OpenArchive>>>>);
+type ArchiveEntry = Arc<Mutex<OpenArchive>>;
+
+pub(crate) struct ArchiveCache(pub(crate) Mutex<VecDeque<ArchiveEntry>>);
 
 impl ArchiveCache {
     pub(crate) fn new() -> Self {

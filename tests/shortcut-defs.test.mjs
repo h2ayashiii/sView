@@ -53,7 +53,10 @@ describe("shortcut-defs", () => {
       action: "deleteCurrent",
       preventDefault: true,
     });
-    assert.equal(resolveShortcutAction({ key: "Backspace", metaKey: true, repeat: true }, macCtx), null);
+    assert.equal(
+      resolveShortcutAction({ key: "Backspace", metaKey: true, repeat: true }, macCtx),
+      null
+    );
     assert.deepEqual(resolveShortcutAction({ key: "Backspace" }, macCtx), {
       action: "stepPrev",
       preventDefault: true,

@@ -281,7 +281,10 @@ listen("settings-changed", (event) => {
   if (!settingsLoaded) {
     const payload = /** @type {Record<string, any>} */ (event.payload);
     const changes =
-      payload && typeof payload === "object" && payload.changes && typeof payload.changes === "object"
+      payload &&
+      typeof payload === "object" &&
+      payload.changes &&
+      typeof payload.changes === "object"
         ? payload.changes
         : payload;
     Object.assign(startupDeltas, changes);

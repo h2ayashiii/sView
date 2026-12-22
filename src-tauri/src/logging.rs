@@ -108,14 +108,16 @@ pub(crate) fn open_folder(dir: &Path) -> Result<(), String> {
         .arg(dir)
         .spawn()
         // explorer は成功しても非 0 を返すことがあるため、起動できたかだけを見る
-        .map(|_child| {
+        .map(|child| {
             #[cfg(unix)]
             {
-                let mut child = _child;
+                let mut child = child;
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
             }
+            #[cfg(not(unix))]
+            let _ = child;
         })
         .map_err(|e| format!("フォルダを開けません: {e}"))
 }

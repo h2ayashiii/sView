@@ -361,11 +361,11 @@ pub(crate) fn scan_subtitle_blocks_inner<R: BufRead + Seek>(
                     in_block_group = false;
                     group_end = None;
                 }
-                let Some(rem_after_track) = (if size > 0 { Some(size) } else { None }) else {
+                if size == 0 {
                     continue;
-                };
+                }
                 let (track, track_len) = read_ebml_vint(r, false)?;
-                let Some(after_track) = rem_after_track.checked_sub(track_len) else {
+                let Some(after_track) = size.checked_sub(track_len) else {
                     // 壊れた短いブロックでストリームがずれないようスキップ
                     break;
                 };

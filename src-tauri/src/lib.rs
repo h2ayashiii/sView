@@ -374,6 +374,7 @@ pub fn run() {
             // 起動引数のファイルまたは macOS の Opened で届いた先頭ファイルは main で開く。
             // ウィンドウを作る前に預けておく（Windows ではウィンドウを作る間に
             // フロントエンドが動き出し、預ける前に get_startup_file を呼んで空振りすることがある）
+            #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
             let mut pending_opens = app
                 .state::<PendingOpens>()
                 .0

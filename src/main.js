@@ -1931,7 +1931,8 @@ ibSeek.addEventListener("pointermove", (e) => {
   if (imageSeekDragging || images.length < 2) return;
   const r = ibSeek.getBoundingClientRect();
   const track = r.width - RANGE_THUMB_PX;
-  const ratio = track > 0 ? Math.min(1, Math.max(0, (e.clientX - r.left - RANGE_THUMB_PX / 2) / track)) : 0;
+  const ratio =
+    track > 0 ? Math.min(1, Math.max(0, (e.clientX - r.left - RANGE_THUMB_PX / 2) / track)) : 0;
   const i = Math.round(ratio * (images.length - 1));
   showImageTip(imageSeekTarget(i), e.clientX, { anchorRect: r });
 });
@@ -3089,7 +3090,10 @@ listen("settings-changed", (event) => {
   if (!settingsLoaded) {
     const payload = /** @type {Record<string, any>} */ (event.payload);
     const changes =
-      payload && typeof payload === "object" && payload.changes && typeof payload.changes === "object"
+      payload &&
+      typeof payload === "object" &&
+      payload.changes &&
+      typeof payload.changes === "object"
         ? payload.changes
         : payload;
     Object.assign(startupDeltas, changes);
