@@ -251,8 +251,11 @@ pub(crate) fn read_moov_bytes<R: Read + Seek>(
 /// esds ボックスのペイロード（version/flags 込み）から AudioSpecificConfig（タグ 0x05）を取り出す
 pub(crate) fn parse_esds_asc(esds: &[u8]) -> Option<Vec<u8>> {
     let body = esds.get(4..)?;
-    find_mpeg4_descriptor(body, 0x05)
+    find_mpeg4_descriptor(body, 0x05, 0)
 }
+
+/// MPEG-4 記述子の最大再帰深度（正常な esds は 0x03 → 0x04 → 0x05 の 3 階層）
+const MAX_DESCRIPTOR_DEPTH: usize = 8;
 
 fn read_desc_length(data: &[u8]) -> Option<(usize, usize)> {
     let mut len = 0usize;
@@ -265,15 +268,19 @@ fn read_desc_length(data: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn find_mpeg4_descriptor(data: &[u8], target_tag: u8) -> Option<Vec<u8>> {
+fn find_mpeg4_descriptor(data: &[u8], target_tag: u8, depth: usize) -> Option<Vec<u8>> {
+    if depth >= MAX_DESCRIPTOR_DEPTH {
+        return None;
+    }
     let mut p = 0;
     while p < data.len() {
         let tag = data[p];
         p += 1;
         let (len, used) = read_desc_length(&data[p..])?;
         p += used;
-        let payload = data.get(p..p + len)?;
-        p += len;
+        let end = p.checked_add(len)?;
+        let payload = data.get(p..end)?;
+        p = end;
         if tag == target_tag {
             return Some(payload.to_vec());
         }
@@ -292,13 +299,17 @@ fn find_mpeg4_descriptor(data: &[u8], target_tag: u8) -> Option<Vec<u8>> {
                 if flags & 0x20 != 0 {
                     inner += 2; // OCRstreamFlag
                 }
-                if let Some(found) = find_mpeg4_descriptor(payload.get(inner..)?, target_tag) {
+                if let Some(found) =
+                    find_mpeg4_descriptor(payload.get(inner..)?, target_tag, depth + 1)
+                {
                     return Some(found);
                 }
             }
             // DecoderConfigDescrTag: 13 バイト固定ヘッダの後に DecSpecificInfoTag
             0x04 => {
-                if let Some(found) = find_mpeg4_descriptor(payload.get(13..)?, target_tag) {
+                if let Some(found) =
+                    find_mpeg4_descriptor(payload.get(13..)?, target_tag, depth + 1)
+                {
                     return Some(found);
                 }
             }
@@ -470,8 +481,9 @@ fn parse_trex_list(moov: &[u8]) -> Vec<TrexDefaults> {
 
 pub(crate) fn parse_trak(trak: &[u8], movie_timescale: u32) -> Option<ParsedTrack<'_>> {
     let tkhd = find_box(trak, b"tkhd")?;
-    let tkhd_ver = *tkhd.first()?;
-    let tkhd_flags = u32::from_be_bytes([0, tkhd[1], tkhd[2], tkhd[3]]);
+    let tkhd_head = tkhd.get(..4)?;
+    let tkhd_ver = tkhd_head[0];
+    let tkhd_flags = u32::from_be_bytes([0, tkhd_head[1], tkhd_head[2], tkhd_head[3]]);
     let enabled = tkhd_flags & 1 != 0;
     let (track_id, wh_off) = if tkhd_ver == 1 {
         (read_u32(tkhd, 20)?, 88usize)
@@ -630,7 +642,11 @@ fn parse_sample_table(stbl: &[u8], edit: EditOffset) -> (Vec<Mp4Sample>, SampleT
             .get(ei + 1)
             .map_or(chunk_offsets.len(), |&(c, _)| c)
             .min(chunk_offsets.len());
-        for &chunk_off in &chunk_offsets[first_chunk.min(chunk_offsets.len())..next_chunk] {
+        let start = first_chunk.min(chunk_offsets.len());
+        let Some(range) = chunk_offsets.get(start..next_chunk) else {
+            continue;
+        };
+        for &chunk_off in range {
             let mut cur_off = chunk_off;
             for _ in 0..spc {
                 if s_idx >= sample_count {
@@ -715,11 +731,12 @@ fn parse_sample_table(stbl: &[u8], edit: EditOffset) -> (Vec<Mp4Sample>, SampleT
     let mut keyframes = if let Some(stss) = find_box(stbl, b"stss") {
         let mut flags = vec![false; sample_count];
         if let Some(cnt) = read_u32(stss, 4) {
-            for i in 0..cnt as usize {
-                if let Some(n) = read_u32(stss, 8 + i * 4)
-                    && n >= 1
-                    && (n as usize) <= sample_count
-                {
+            let max_cnt = (cnt as usize).min(stss.len().saturating_sub(8) / 4);
+            for i in 0..max_cnt {
+                let Some(n) = read_u32(stss, 8 + i * 4) else {
+                    break;
+                };
+                if n >= 1 && (n as usize) <= sample_count {
                     flags[n as usize - 1] = true;
                 }
             }
@@ -863,9 +880,12 @@ fn parse_moof_samples(
     audio_edit: EditOffset,
     trex: &[TrexDefaults],
     video_stats: &mut (f64, usize, Option<i64>),
+    video_budget: usize,
+    audio_budget: usize,
 ) -> (Vec<Mp4Sample>, Vec<Mp4Sample>) {
     let mut video = Vec::new();
     let mut audio = Vec::new();
+    let mut prev_traf_end = moof_file_pos;
     for (kind, traf) in SliceBoxes::new(moof) {
         if &kind != b"traf" {
             continue;
@@ -882,21 +902,20 @@ fn parse_moof_samples(
         };
         let is_video = track_id == video_id;
         let is_audio = audio_id == Some(track_id);
-        if !is_video && !is_audio {
-            continue;
-        }
         let defaults = trex
             .iter()
             .find(|t| t.track_id == track_id)
             .copied()
             .unwrap_or_default();
         let mut p = 8usize;
-        let mut base_data_offset = if tf_flags & 0x00_0001 != 0 {
+        let traf_base_offset = if tf_flags & 0x00_0001 != 0 {
             let Some(v) = read_u64(tfhd, p) else { continue };
             p += 8;
             v
-        } else {
+        } else if tf_flags & 0x02_0000 != 0 {
             moof_file_pos
+        } else {
+            prev_traf_end
         };
         if tf_flags & 0x00_0002 != 0 {
             p += 4; // sample_description_index
@@ -924,7 +943,7 @@ fn parse_moof_samples(
         let base_decode_time = find_box(traf, b"tfdt").map_or(0i64, |tfdt| {
             let ver = tfdt.first().copied().unwrap_or(0);
             if ver == 1 {
-                read_u64(tfdt, 4).unwrap_or(0) as i64
+                read_u64(tfdt, 4).unwrap_or(0).min(i64::MAX as u64) as i64
             } else {
                 read_u32(tfdt, 4).unwrap_or(0) as i64
             }
@@ -932,6 +951,7 @@ fn parse_moof_samples(
         let edit = if is_video { video_edit } else { audio_edit };
 
         let mut cur_dts = base_decode_time;
+        let mut prev_trun_end = traf_base_offset;
         for (ck, trun) in SliceBoxes::new(traf) {
             if &ck != b"trun" || trun.len() < 8 {
                 continue;
@@ -941,15 +961,50 @@ fn parse_moof_samples(
             let Some(count) = read_u32(trun, 4) else {
                 continue;
             };
-            let count = count.min(MAX_MP4_SAMPLES as u32);
             let mut tp = 8usize;
+            // ISO/IEC 14496-12 §8.8.8: data_offset は常に traf 先頭の base_data_offset 基準
             let mut cur_off = if tr_flags & 0x0001 != 0 {
-                let data_off = read_i32(trun, tp).unwrap_or(0) as i64;
+                let data_off = i128::from(read_i32(trun, tp).unwrap_or(0));
                 tp += 4;
-                (base_data_offset as i64 + data_off).max(0) as u64
+                (i128::from(traf_base_offset) + data_off).clamp(0, u64::MAX as i128) as u64
             } else {
-                base_data_offset
+                prev_trun_end
             };
+            if !is_video && !is_audio {
+                if tr_flags & 0x0004 != 0 {
+                    tp += 4;
+                }
+                for _ in 0..count {
+                    if tr_flags & 0x0100 != 0 {
+                        tp += 4;
+                    }
+                    let sz = if tr_flags & 0x0200 != 0 {
+                        let Some(v) = read_u32(trun, tp) else { break };
+                        tp += 4;
+                        v
+                    } else {
+                        default_size
+                    };
+                    if tr_flags & 0x0400 != 0 {
+                        tp += 4;
+                    }
+                    if tr_flags & 0x0800 != 0 {
+                        tp += 4;
+                    }
+                    cur_off = cur_off.saturating_add(sz as u64);
+                }
+                prev_trun_end = cur_off;
+                continue;
+            }
+            let remaining = if is_video {
+                video_budget.saturating_sub(video.len())
+            } else {
+                audio_budget.saturating_sub(audio.len())
+            };
+            if remaining == 0 {
+                break;
+            }
+            let count = (count as usize).min(remaining);
             let first_flags = if tr_flags & 0x0004 != 0 {
                 let f = read_u32(trun, tp);
                 tp += 4;
@@ -993,7 +1048,10 @@ fn parse_moof_samples(
                     0
                 };
                 let keyframe = (s_flags & 0x0001_0000) == 0;
-                let pts = cur_dts + cto - edit.media_offset + edit.empty_delay;
+                let pts = cur_dts
+                    .saturating_add(cto)
+                    .saturating_sub(edit.media_offset)
+                    .saturating_add(edit.empty_delay);
                 let sample = Mp4Sample {
                     offset: cur_off,
                     pts,
@@ -1005,16 +1063,17 @@ fn parse_moof_samples(
                         video_stats.0 += dur as f64;
                         video_stats.1 += 1;
                     }
-                    video_stats.2 = Some(pts + dur as i64);
+                    video_stats.2 = Some(pts.saturating_add(dur as i64));
                     video.push(sample);
                 } else {
                     audio.push(sample);
                 }
-                cur_off += size as u64;
-                cur_dts += dur as i64;
+                cur_off = cur_off.saturating_add(size as u64);
+                cur_dts = cur_dts.saturating_add(dur as i64);
             }
-            base_data_offset = cur_off;
+            prev_trun_end = cur_off;
         }
+        prev_traf_end = prev_trun_end;
     }
     (video, audio)
 }
@@ -1069,7 +1128,10 @@ impl Mp4Source {
             .collect();
         let video_trak = tracks
             .iter()
-            .find(|t| &t.handler == b"vide")
+            .find(|t| {
+                &t.handler == b"vide" && t.stsd_entry.as_ref().is_some_and(|(k, _)| k == b"av01")
+            })
+            .or_else(|| tracks.iter().find(|t| &t.handler == b"vide"))
             .ok_or("この動画には映像がありません")?;
         let mut video = parse_av1_video_track(video_trak)?;
 
@@ -1136,7 +1198,9 @@ impl Mp4Source {
             {
                 if &bx.kind == b"moof" {
                     let sz = bx.end.saturating_sub(bx.body);
-                    if sz <= MAX_MOOF_BYTES && video_samples.len() < MAX_MP4_SAMPLES {
+                    let v_budget = MAX_MP4_SAMPLES.saturating_sub(video_samples.len());
+                    let a_budget = MAX_MP4_SAMPLES.saturating_sub(audio_samples.len());
+                    if sz <= MAX_MOOF_BYTES && (v_budget > 0 || a_budget > 0) {
                         let mut moof = vec![0u8; sz as usize];
                         reader
                             .read_exact(&mut moof)
@@ -1150,6 +1214,8 @@ impl Mp4Source {
                             audio_edit,
                             &trex,
                             &mut moof_stats,
+                            v_budget,
+                            a_budget,
                         );
                         video_samples.extend(vs);
                         audio_samples.extend(as_);

@@ -6,7 +6,8 @@ use tauri::AppHandle;
 use tauri::ipc::Response;
 
 use crate::ffmpeg::{
-    RunError, configured_ffmpeg_path, run_command_with_timeout, validate_ffmpeg_path,
+    RunError, configured_ffmpeg_path, run_command_with_timeout, run_command_with_timeout_capped,
+    validate_ffmpeg_path,
 };
 use crate::mkv::remux::RemuxAudioTrack;
 use crate::mkv::subtitles::SubtitleCue;
@@ -19,6 +20,9 @@ const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// 字幕抽出のタイムアウト（数 GB の動画の全編スキャンに対応）
 const SUBTITLE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 字幕 WebVTT 出力の読み取り上限（32 MiB）
+const MAX_SUBTITLE_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
 /// テキスト字幕として WebVTT 抽出できるコーデック名（小文字）
 const TEXT_SUBTITLE_CODECS: &[&str] = &[
@@ -219,12 +223,41 @@ pub(crate) fn parse_video_metadata(stderr: &str) -> VideoMetadata {
 }
 
 /// FFmpeg を使って動画のチャプター・音声・テキスト字幕のメタ情報を軽量に読む
+/// 直近 8 件を (ffmpeg, path, 更新日時, サイズ) でキャッシュし、情報ウィンドウ開閉時の重複起動を避ける
 pub(crate) fn probe_video_metadata(
     ffmpeg_path: &Path,
     video_path: &Path,
 ) -> Result<VideoMetadata, String> {
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    type CacheKey = (PathBuf, PathBuf, Option<SystemTime>, u64);
+    static META_CACHE: OnceLock<Mutex<VecDeque<(CacheKey, VideoMetadata)>>> = OnceLock::new();
+    const MAX_META_CACHE: usize = 8;
+
     if let Err((summary, detail)) = validate_ffmpeg_path(ffmpeg_path) {
         return Err(format!("FFmpeg を使えません（{summary}）: {detail}"));
+    }
+    let key = std::fs::metadata(video_path).ok().map(|m| {
+        (
+            ffmpeg_path.to_path_buf(),
+            video_path.to_path_buf(),
+            m.modified().ok(),
+            m.len(),
+        )
+    });
+    if let Some(ref k) = key
+        && let Ok(mut cache) = META_CACHE
+            .get_or_init(|| Mutex::new(VecDeque::new()))
+            .lock()
+        && let Some(pos) = cache.iter().position(|(ck, _)| ck == k)
+    {
+        let entry = cache.remove(pos).expect("position in range");
+        let meta = entry.1.clone();
+        cache.push_back(entry);
+        return Ok(meta);
     }
     let input = video_path.to_string_lossy();
     let out = run_command_with_timeout(
@@ -236,7 +269,19 @@ pub(crate) fn probe_video_metadata(
         RunError::Timeout => "FFmpeg の応答がタイムアウトしました".to_string(),
         RunError::Spawn(msg) => msg,
     })?;
-    Ok(parse_video_metadata(&out.stderr))
+    let meta = parse_video_metadata(&out.stderr);
+    if let Some(k) = key
+        && let Ok(mut cache) = META_CACHE
+            .get_or_init(|| Mutex::new(VecDeque::new()))
+            .lock()
+    {
+        cache.retain(|(ck, _)| ck != &k);
+        cache.push_back((k, meta.clone()));
+        while cache.len() > MAX_META_CACHE {
+            cache.pop_front();
+        }
+    }
+    Ok(meta)
 }
 
 /// FFmpeg 設定時のみ動画のメタデータ（チャプター・音声・テキスト字幕一覧）を返す。
@@ -321,7 +366,7 @@ pub(crate) fn extract_subtitle_cues(
     }
     let input = video_path.to_string_lossy();
     let map_arg = format!("0:s:{stream_index}");
-    let out = run_command_with_timeout(
+    let out = run_command_with_timeout_capped(
         ffmpeg_path,
         &[
             "-hide_banner",
@@ -337,6 +382,7 @@ pub(crate) fn extract_subtitle_cues(
             "pipe:1",
         ],
         SUBTITLE_TIMEOUT,
+        MAX_SUBTITLE_OUTPUT_BYTES,
     )
     .map_err(|e| match e {
         RunError::Timeout => "字幕の読み込みがタイムアウトしました".to_string(),
@@ -344,6 +390,14 @@ pub(crate) fn extract_subtitle_cues(
     })?;
     if !out.success {
         return Err("字幕を抽出できませんでした".to_string());
+    }
+    if out.stdout_truncated {
+        log::warn!(
+            "字幕出力が上限 ({} bytes) を超えたため読み込みを中止しました: {}",
+            MAX_SUBTITLE_OUTPUT_BYTES,
+            video_path.display()
+        );
+        return Err("字幕データが大きすぎるため読み込めませんでした".to_string());
     }
     Ok(parse_webvtt(&out.stdout))
 }
@@ -393,7 +447,7 @@ pub(crate) fn extract_thumbnail_jpeg(
         "-i",
         input.as_ref(),
         "-map",
-        "0:v:0",
+        "0:V:0",
         "-frames:v",
         "1",
         "-vf",
@@ -444,16 +498,20 @@ pub(crate) fn extract_thumbnail_jpeg(
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader_thread.join();
+                    thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    drop(reader_thread);
                     return Err("サムネイルの生成がタイムアウトしました".to_string());
                 }
                 thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
                 let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader_thread.join();
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                drop(reader_thread);
                 return Err(format!("サムネイル生成の確認に失敗しました: {e}"));
             }
         }

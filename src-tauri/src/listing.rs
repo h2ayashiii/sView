@@ -214,7 +214,7 @@ pub(crate) fn prepare_startup_listing(
 
 /// 表示中の画像を OS のゴミ箱（Windows: ごみ箱 / macOS: ゴミ箱）へ送る。
 /// 完全削除はしないので、取り違えても OS 側から戻せる
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn delete_image(path: String) -> Result<(), String> {
     let target = PathBuf::from(&path);
     if !target.is_file() {

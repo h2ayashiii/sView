@@ -162,16 +162,16 @@ impl<'a> BitReader<'a> {
     fn read_uvlc(&mut self) -> Option<u32> {
         let mut leading = 0usize;
         while !self.read_bit()? {
-            leading += 1;
-            if leading >= 32 {
-                return Some(u32::MAX);
-            }
+            leading = leading.saturating_add(1);
+        }
+        if leading >= 32 {
+            return Some(u32::MAX);
         }
         if leading == 0 {
             return Some(0);
         }
         let val = self.read_bits(leading)?;
-        Some(val + ((1u32 << leading) - 1))
+        Some(val.saturating_add((1u32 << leading) - 1))
     }
 }
 
@@ -811,6 +811,12 @@ mod decoder {
     // 呼び出し側（MkvStream）が Mutex で排他制御する
     unsafe impl Send for Av1Decoder {}
 
+    enum PullStatus {
+        Frame,
+        Again,
+        Error,
+    }
+
     impl Av1Decoder {
         pub(crate) fn new() -> Result<Self, String> {
             let mut settings = MaybeUninit::<Dav1dSettings>::uninit();
@@ -862,18 +868,25 @@ mod decoder {
             // 元の 90 kHz PTS をそのまま乗せ、出力ピクチャで取り戻す（VFR でも音ズレしない）
             data.0.m.timestamp = pts;
 
+            let mut sent = false;
             for _ in 0..64 {
                 let res = unsafe { dav1d_send_data(Some(ctx), NonNull::new(&raw mut data.0)) };
                 if res.0 == 0 {
+                    sent = true;
                     break;
                 }
                 if is_eagain(res) {
                     // 内部キューが満杯なので 1 枚取り出してから再送する
-                    self.pull_one(on_frame)?;
+                    let _ = self.pull_one(on_frame)?;
                     continue;
                 }
                 // 壊れたパケットが 1 つ混ざっていても全体が即死しないよう読み飛ばす（DataGuard が解放）
                 return Ok(());
+            }
+            if !sent {
+                log::warn!(
+                    "AV1 デコーダの入力キューが詰まったためパケットを破棄しました (pts={pts})"
+                );
             }
             // 通常時は 1 パケット投入ごとに 1 回だけ取り出す。
             // 連続して呼ぶと rav1d が drain モードに入りフレーム並列度が落ちるため
@@ -881,23 +894,23 @@ mod decoder {
             Ok(())
         }
 
-        /// デコード済みフレームを最大 1 枚取り出す。取り出せたら true、EAGAIN なら false
+        /// デコード済みフレームを最大 1 枚取り出す
         fn pull_one(
             &mut self,
             on_frame: &mut impl FnMut(&DecodedFrame<'_>) -> Result<(), String>,
-        ) -> Result<bool, String> {
+        ) -> Result<PullStatus, String> {
             let ctx = self.ctx.ok_or("AV1 デコーダは閉じています")?;
             let mut guard = PicGuard(Dav1dPicture::default());
             let res = unsafe { dav1d_get_picture(Some(ctx), NonNull::new(&raw mut guard.0)) };
             if res.0 == 0 {
                 Self::dispatch_picture(&guard.0, on_frame)?;
-                return Ok(true);
+                return Ok(PullStatus::Frame);
             }
             if is_eagain(res) {
-                return Ok(false);
+                return Ok(PullStatus::Again);
             }
             // 単一フレームの復号エラーは読み飛ばして次へ進める
-            Ok(false)
+            Ok(PullStatus::Error)
         }
 
         /// EOF 時にデコーダ内部の遅延フレームをすべて吐き出す
@@ -908,11 +921,16 @@ mod decoder {
             // rav1d は直前の呼び出しが send_data のとき 1 回目の get_picture で drain モードに入り、
             // 2 回目以降で遅延フレームを返し始めるため、EAGAIN が 2 回連続するまで回す
             let mut consecutive_eagain = 0u8;
-            while consecutive_eagain < 2 {
-                if self.pull_one(on_frame)? {
-                    consecutive_eagain = 0;
-                } else {
-                    consecutive_eagain += 1;
+            let mut iterations = 0u32;
+            const MAX_DRAIN_ITERS: u32 = 1024;
+            while consecutive_eagain < 2 && iterations < MAX_DRAIN_ITERS {
+                iterations += 1;
+                match self.pull_one(on_frame)? {
+                    PullStatus::Frame => consecutive_eagain = 0,
+                    PullStatus::Again => consecutive_eagain += 1,
+                    PullStatus::Error => {
+                        // 復号エラーだけでは終了扱いにしない（残りの正常な遅延フレームを取り出す）
+                    }
                 }
             }
             Ok(())

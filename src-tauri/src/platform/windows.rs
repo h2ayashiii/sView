@@ -78,8 +78,8 @@ pub(crate) mod win_assoc {
     fn current_prog_id(ext: &str) -> Option<String> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let base = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{ext}");
-        // 本人が「既定のアプリ」で選んだもの（Windows 11 の新しい版は UserChoiceLatest）
-        for sub in ["UserChoiceLatest", "UserChoice"] {
+        // 本人が「既定のアプリ」で選んだもの（Windows 11 24H2 以降は UserChoiceLatest\ProgId 配下）
+        for sub in [r"UserChoiceLatest\ProgId", "UserChoiceLatest", "UserChoice"] {
             if let Ok(id) = hkcu
                 .open_subkey(format!(r"{base}\{sub}"))
                 .and_then(|k| k.get_value::<String, _>("ProgId"))

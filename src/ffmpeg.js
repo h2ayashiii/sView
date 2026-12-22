@@ -1,5 +1,5 @@
 import { buildCheckViewModel, matchFfmpegCheck, normalizeFfmpegPath } from "./ffmpeg-format.js";
-import { normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
+import { mergeSettingsEvent, normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
 import { applyTheme } from "./theme.js";
 
 // FFmpeg 連携ウィンドウ。ユーザーが独自に導入した FFmpeg の実行ファイルを指定し、
@@ -13,6 +13,7 @@ const emit = tauri.event?.emit ?? (() => Promise.resolve());
 const listen = tauri.event?.listen ?? (() => Promise.resolve());
 const openDialog = tauri.dialog?.open ?? null;
 const ffmpegWindow = tauri.window?.getCurrentWindow?.() ?? null;
+const ownLabel = ffmpegWindow?.label ?? "ffmpeg";
 
 // 閉じても破棄はされず（Rust 側で隠すだけ）、次に開くときは同じウィンドウを使う
 function closeWindow() {
@@ -21,7 +22,7 @@ function closeWindow() {
 
 document.getElementById("s-close").addEventListener("click", closeWindow);
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeWindow();
+  if (e.key === "Escape" && !e.isComposing) closeWindow();
 });
 // パス入力欄と結果のコピー領域以外はブラウザ既定のコンテキストメニューを出さない
 window.addEventListener("contextmenu", (e) => {
@@ -141,12 +142,17 @@ function renderResult(result) {
   }
 }
 
+let settingsLoaded = false;
+/** @type {Record<string, any>} */
+let startupDeltas = {};
+
 /** @param {string} path */
 async function saveFfmpegPath(path, statusText = "保存しました") {
-  settings = { ...settings, ffmpegPath: path, ffmpegCheck: null };
-  emit("settings-changed", settings).catch(() => {});
+  const changes = { ffmpegPath: path, ffmpegCheck: null };
+  settings = { ...settings, ...changes };
   try {
-    await invoke("save_settings", { settings: { ffmpegPath: path, ffmpegCheck: null } });
+    await invoke("save_settings", { settings: changes });
+    emit("settings-changed", { source: ownLabel, changes }).catch(() => {});
     if (statusText) setStatus(statusText);
   } catch (e) {
     setStatus(String(e), true);
@@ -155,10 +161,11 @@ async function saveFfmpegPath(path, statusText = "保存しました") {
 
 /** @param {import("./types.d.ts").FfmpegCheckResult} result */
 async function saveFfmpegCheck(result) {
-  settings = { ...settings, ffmpegCheck: result };
-  emit("settings-changed", settings).catch(() => {});
+  const changes = { ffmpegCheck: result };
+  settings = { ...settings, ...changes };
   try {
-    await invoke("save_settings", { settings: { ffmpegCheck: result } });
+    await invoke("save_settings", { settings: changes });
+    emit("settings-changed", { source: ownLabel, changes }).catch(() => {});
   } catch (e) {
     setStatus(String(e), true);
   }
@@ -209,20 +216,26 @@ browseBtn.addEventListener("click", async () => {
     setStatus("ファイル選択ダイアログを開けません", true);
     return;
   }
+  const token = ++checkToken;
+  browseBtn.disabled = true;
+  checkBtn.disabled = true;
   try {
     const selected = await openDialog({
       multiple: false,
       directory: false,
       ...(IS_MAC ? {} : { filters: [{ name: "実行ファイル", extensions: ["exe"] }] }),
     });
-    if (typeof selected !== "string" || !selected) return;
+    if (token !== checkToken || typeof selected !== "string" || !selected) return;
     const normalized = normalizeFfmpegPath(selected);
     pathInput.value = normalized;
     await saveFfmpegPath(normalized, "パスを保存しました");
+    if (token !== checkToken) return;
     // FFmpeg を指定した初回はその場で自動的に生存・種別・バージョン確認を行う
     await runCheck(normalized);
   } catch (e) {
     setStatus(String(e), true);
+  } finally {
+    syncButtons();
   }
 });
 
@@ -234,9 +247,11 @@ async function commitAndCheck() {
     syncButtons();
     return;
   }
+  const token = ++checkToken;
   const changed = normalized !== normalizeFfmpegPath(settings.ffmpegPath);
   if (changed) {
     await saveFfmpegPath(normalized, "パスを保存しました");
+    if (token !== checkToken) return;
   }
   await runCheck(normalized);
 }
@@ -281,12 +296,20 @@ function renderSavedState() {
 }
 
 listen("settings-changed", (event) => {
-  const next = normalizeSettings(event.payload);
-  applyFfmpegTheme(next);
-  if (document.hasFocus()) return;
+  const next = mergeSettingsEvent(settings, event.payload, ownLabel);
+  if (!next) return;
+  if (!settingsLoaded) {
+    const payload = /** @type {Record<string, any>} */ (event.payload);
+    const changes =
+      payload && typeof payload === "object" && payload.changes && typeof payload.changes === "object"
+        ? payload.changes
+        : payload;
+    Object.assign(startupDeltas, changes);
+  }
   const prevPath = normalizeFfmpegPath(settings.ffmpegPath);
   const prevCheckedAt = settings.ffmpegCheck?.checkedAt ?? 0;
   settings = next;
+  applyFfmpegTheme(settings);
   const nextPath = normalizeFfmpegPath(settings.ffmpegPath);
   const nextCheckedAt = settings.ffmpegCheck?.checkedAt ?? 0;
   if (!checking && (nextPath !== prevPath || nextCheckedAt !== prevCheckedAt)) {
@@ -300,10 +323,15 @@ syncButtons();
 
 invoke("load_settings")
   .then((saved) => {
-    settings = normalizeSettings(saved);
+    settingsLoaded = true;
+    const base = saved && typeof saved === "object" ? saved : {};
+    settings = normalizeSettings({ ...base, ...startupDeltas });
+    startupDeltas = {};
     applyFfmpegTheme(settings);
     renderSavedState();
   })
   .catch((e) => {
+    settingsLoaded = true;
+    startupDeltas = {};
     setStatus(String(e), true);
   });

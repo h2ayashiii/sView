@@ -9,16 +9,28 @@ use zip::ZipArchive;
 
 use crate::media::{ImageList, MAX_DEPTH, MAX_ENTRY_BYTES, MediaKind, is_image, natural_cmp};
 
-/// 直近に開いた書庫のハンドルを 1 つだけ保持する。
-/// ZipArchive は生成時に末尾のセントラルディレクトリだけを読むため、
-/// 書庫全体をメモリに展開することはない（実データは要求された1件のみ展開）。
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// 同時に開いておく書庫キャッシュの上限
+const MAX_CACHED_ARCHIVES: usize = 4;
+
+/// 直近に開いた書庫のハンドルを最大 MAX_CACHED_ARCHIVES 件保持する。
+/// 各書庫は個別の Mutex で守るため、展開中に別ウィンドウの書庫アクセスを止めない
 pub(crate) struct OpenArchive {
     path: PathBuf,
     /// (更新日時, サイズ) — 書庫が差し替えられていたら開き直すための目印
     stamp: (Option<std::time::SystemTime>, u64),
     zip: ZipArchive<BufReader<File>>,
 }
-pub(crate) struct ArchiveCache(pub(crate) Mutex<Option<OpenArchive>>);
+
+pub(crate) struct ArchiveCache(pub(crate) Mutex<VecDeque<Arc<Mutex<OpenArchive>>>>);
+
+impl ArchiveCache {
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(VecDeque::new()))
+    }
+}
 
 /// 書庫を開いてキャッシュしたうえで `f` を適用する。
 /// 同じ書庫を続けて読む場合はファイルを開き直さない。
@@ -30,25 +42,57 @@ pub(crate) fn with_archive<T>(
     let meta = fs::metadata(path).map_err(|e| format!("書庫を開けません: {e}"))?;
     let stamp = (meta.modified().ok(), meta.len());
 
-    let mut slot = cache
-        .0
+    let existing = {
+        let mut entries = cache
+            .0
+            .lock()
+            .map_err(|_| "書庫キャッシュを取得できません".to_string())?;
+        if let Some(pos) = entries.iter().position(|entry| {
+            entry
+                .try_lock()
+                .is_ok_and(|a| a.path == path && a.stamp == stamp)
+        }) {
+            let entry = entries.remove(pos).expect("position in range");
+            entries.push_back(entry.clone());
+            Some(entry)
+        } else {
+            None
+        }
+    };
+
+    if let Some(entry) = existing {
+        let mut guard = entry
+            .lock()
+            .map_err(|_| "書庫キャッシュを取得できません".to_string())?;
+        if guard.path == path && guard.stamp == stamp {
+            return f(&mut guard.zip);
+        }
+    }
+
+    // 開く処理とセントラルディレクトリの読み取りは全体ロックの外で行う
+    let file = File::open(path).map_err(|e| format!("書庫を開けません: {e}"))?;
+    let zip =
+        ZipArchive::new(BufReader::new(file)).map_err(|e| format!("書庫を読めません: {e}"))?;
+    let entry = Arc::new(Mutex::new(OpenArchive {
+        path: path.to_path_buf(),
+        stamp,
+        zip,
+    }));
+    {
+        let mut entries = cache
+            .0
+            .lock()
+            .map_err(|_| "書庫キャッシュを取得できません".to_string())?;
+        entries.retain(|e| e.try_lock().is_ok_and(|a| a.path != path));
+        entries.push_back(entry.clone());
+        while entries.len() > MAX_CACHED_ARCHIVES {
+            entries.pop_front();
+        }
+    }
+    let mut guard = entry
         .lock()
         .map_err(|_| "書庫キャッシュを取得できません".to_string())?;
-    let fresh = slot
-        .as_ref()
-        .is_some_and(|a| a.path == path && a.stamp == stamp);
-    if !fresh {
-        let file = File::open(path).map_err(|e| format!("書庫を開けません: {e}"))?;
-        // セントラルディレクトリ（末尾の索引）のみを読む。全体展開はしない
-        let zip =
-            ZipArchive::new(BufReader::new(file)).map_err(|e| format!("書庫を読めません: {e}"))?;
-        *slot = Some(OpenArchive {
-            path: path.to_path_buf(),
-            stamp,
-            zip,
-        });
-    }
-    f(&mut slot.as_mut().expect("just inserted").zip)
+    f(&mut guard.zip)
 }
 
 /// 展開時の初期確保サイズの上限（ヘッダの申告サイズをそのまま確保して巨大メモリを掴まない）

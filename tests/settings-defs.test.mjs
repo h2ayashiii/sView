@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  mergeSettingsEvent,
   normalizeSettings,
   SETTINGS_DEFAULTS,
   SETTINGS_SECTIONS,
@@ -107,5 +108,49 @@ describe("settings-defs", () => {
       "/opt/homebrew/bin/ffmpeg"
     );
     assert.equal(normalizeSettings({ videoSeekPreview: false }).videoSeekPreview, false);
+  });
+
+  it("範囲設定と音量は有効な範囲にクランプされ、NaN は既定値に戻る", () => {
+    const out = normalizeSettings({
+      wheelSensitivity: 99,
+      backgroundOpacity: 5,
+      videoVolume: 150,
+      audioVolume: -10,
+    });
+    assert.equal(out.wheelSensitivity, 10);
+    assert.equal(out.backgroundOpacity, 20);
+    assert.equal(out.videoVolume, 100);
+    assert.equal(out.audioVolume, 0);
+
+    const bad = normalizeSettings({
+      wheelSensitivity: "abc",
+      backgroundOpacity: NaN,
+      videoVolume: Infinity,
+    });
+    assert.equal(bad.wheelSensitivity, SETTINGS_DEFAULTS.wheelSensitivity);
+    assert.equal(bad.backgroundOpacity, SETTINGS_DEFAULTS.backgroundOpacity);
+    assert.equal(bad.videoVolume, SETTINGS_DEFAULTS.videoVolume);
+  });
+
+  it("mergeSettingsEvent は差分マージ・自分の source 無視・旧形式互換を処理する", () => {
+    const base = { ...SETTINGS_DEFAULTS, videoVolume: 60, showFilename: true };
+    // 同じ送信元なら null
+    assert.equal(
+      mergeSettingsEvent(base, { source: "main", changes: { showFilename: false } }, "main"),
+      null
+    );
+    // 別送信元の差分は既存項目を保持してマージ
+    const merged = mergeSettingsEvent(
+      base,
+      { source: "settings", changes: { showFilename: false, wheelSensitivity: 99 } },
+      "main"
+    );
+    assert.equal(merged.videoVolume, 60);
+    assert.equal(merged.showFilename, false);
+    assert.equal(merged.wheelSensitivity, 10);
+    // 旧形式（設定全体オブジェクト）もマージ可能
+    const legacy = mergeSettingsEvent(base, { backgroundOpacity: 80 }, "main");
+    assert.equal(legacy.videoVolume, 60);
+    assert.equal(legacy.backgroundOpacity, 80);
   });
 });

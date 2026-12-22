@@ -36,8 +36,7 @@ use crate::platform::windows::win_sizing;
 use crate::settings::CONFIG_DIR_NAME;
 use crate::settings::fits_window_to_image;
 use crate::state::{
-    AspectLock, FolderWatcher, PendingPosition, PerWindow, StartupFile, StartupListing, WindowKind,
-    WindowSlot,
+    AspectLock, FolderWatcher, PendingPosition, StartupFile, StartupListing, WindowKind, WindowSlot,
 };
 use crate::window::{
     KindTarget, current_geometry, default_geometry, keep_aspect_on_resize, kind_target,
@@ -170,20 +169,35 @@ pub(crate) fn create_viewer_window(app: &AppHandle, path: &str) -> Result<Webvie
         NEXT.fetch_add(1, AtomicOrdering::Relaxed)
     );
     config.label = label.clone();
+    let fit = fits_window_to_image(app);
+    let kinds = app.state::<WindowKind>();
+    kinds.with(&label, |state| {
+        state.fit = fit;
+        state.claimed = true;
+    });
+    // WebView の読み込み前に StartupFile / StartupListing を埋めておき、
+    // get_startup_file と open-file の競合・二重オープンを防ぐ
+    app.state::<StartupFile>()
+        .with(&label, |file| *file = Some(path.to_string()));
+    let prepared_kind = fit
+        .then(|| prepare_startup_listing(app, &label, path))
+        .flatten();
+
     let builder = WebviewWindowBuilder::from_config(app, &config)
         .map_err(|e| format!("ウィンドウを作れません: {e}"))?;
-    let window = webview_options(app, builder)
-        .build()
-        .map_err(|e| format!("ウィンドウを作れません: {e}"))?;
+    let window = webview_options(app, builder).build().map_err(|e| {
+        // 構築に失敗したら先行登録した状態を掃除する
+        app.state::<StartupFile>().remove(&label);
+        app.state::<StartupListing>().remove(&label);
+        kinds.remove(&label);
+        format!("ウィンドウを作れません: {e}")
+    })?;
 
     // 「自由に変更」なら種類によらない 1 つの枠、「メディアに合わせる」なら開くファイルの種類の
     // 枠の大きさと位置に置く（ほかのビューアと重なるなら少しずらす）。
     // 前面のビューアの姿を写すと、動画のウィンドウの形のまま画像を開くことになる
     let target = window.as_ref().window();
     let saved = read_window_state(app).unwrap_or_default();
-    let fit = fits_window_to_image(app);
-    let kinds = app.state::<WindowKind>();
-    kinds.with(&label, |state| state.fit = fit);
     let set_applied = |slot: Option<WindowSlot>| {
         kinds.with(&label, |state| state.applied = slot);
     };
@@ -209,7 +223,7 @@ pub(crate) fn create_viewer_window(app: &AppHandle, path: &str) -> Result<Webvie
             front().map(|(geometry, _)| geometry)
         }
     } else {
-        match prepare_startup_listing(app, &label, path) {
+        match prepared_kind {
             Some(k) => {
                 set_applied(Some(WindowSlot::Kind(k)));
                 match kind_target(&saved, k, true) {
@@ -237,19 +251,21 @@ pub(crate) fn create_viewer_window(app: &AppHandle, path: &str) -> Result<Webvie
     Ok(window)
 }
 
+/// macOS で setup() 完了前に届いた Finder / Dock からのファイル要求をすべて保持する
+struct PendingOpens(Mutex<Vec<String>>);
+
 /// ファイルをビューアで開く。まだ何も表示していないビューア（起動直後など）があれば
 /// そこで開き、無ければ新しいウィンドウを作って開く。メインスレッドで呼ぶ
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn open_in_viewer(app: &AppHandle, path: String) {
     let kinds = app.state::<WindowKind>();
     // 起動中で setup がまだ走っていない（ビューアが 1 つも無い）ときは、
-    // これから setup で作る main に預ける。ここで新しいウィンドウを作ると、
-    // あとから作られる空の main と 2 つ並んでしまう
+    // キューに積んで setup 完了後にまとめて開く（複数ファイルの上書き消失を防ぐ）。
     // （Finder から起動すると Opened は setup より先に届く）
     if !app.webview_windows().keys().any(|l| is_viewer(l)) {
-        app.state::<StartupFile>()
-            .with(MAIN_LABEL, |file| *file = Some(path));
-        kinds.with(MAIN_LABEL, |k| k.claimed = true);
+        if let Ok(mut pending) = app.state::<PendingOpens>().0.lock() {
+            pending.push(path);
+        }
         return;
     }
     let mut free = app
@@ -264,22 +280,24 @@ pub(crate) fn open_in_viewer(app: &AppHandle, path: String) {
         .collect::<Vec<_>>();
     // main を優先する（起動直後に Finder から開いたファイルは main で開く）
     free.sort_by_key(|w| w.label() != MAIN_LABEL);
-    let window = match free.into_iter().next() {
-        Some(window) => window,
+    let (window, reused) = match free.into_iter().next() {
+        Some(window) => (window, true),
         None => match create_viewer_window(app, &path) {
-            Ok(window) => window,
+            Ok(window) => (window, false),
             Err(e) => {
                 log::error!("{e}");
                 return;
             }
         },
     };
-    let label = window.label().to_string();
-    kinds.with(&label, |k| k.claimed = true);
-    // フロントエンドが読み込み前なら get_startup_file で、読み込み済みならイベントで受け取る
-    app.state::<StartupFile>()
-        .with(&label, |file| *file = Some(path.clone()));
-    let _ = app.emit_to(label.as_str(), "open-file", path);
+    if reused {
+        let label = window.label().to_string();
+        kinds.with(&label, |k| k.claimed = true);
+        // フロントエンドが読み込み前なら get_startup_file で、読み込み済みならイベントで受け取る
+        app.state::<StartupFile>()
+            .with(&label, |file| *file = Some(path.clone()));
+        let _ = app.emit_to(label.as_str(), "open-file", path);
+    }
     let _ = window.set_focus();
 }
 
@@ -353,10 +371,23 @@ pub fn run() {
                 std::env::consts::ARCH
             );
 
-            // 起動引数のファイルは main で開く。ウィンドウを作る前に預けておく
-            // （Windows ではウィンドウを作る間にフロントエンドが動き出し、
-            // 預ける前に get_startup_file を呼んで空振りすることがある）
-            if let Some(path) = startup_file_from_args() {
+            // 起動引数のファイルまたは macOS の Opened で届いた先頭ファイルは main で開く。
+            // ウィンドウを作る前に預けておく（Windows ではウィンドウを作る間に
+            // フロントエンドが動き出し、預ける前に get_startup_file を呼んで空振りすることがある）
+            let mut pending_opens = app
+                .state::<PendingOpens>()
+                .0
+                .lock()
+                .map(|mut q| std::mem::take(&mut *q))
+                .unwrap_or_default();
+            let first_path = startup_file_from_args().or_else(|| {
+                if pending_opens.is_empty() {
+                    None
+                } else {
+                    Some(pending_opens.remove(0))
+                }
+            });
+            if let Some(path) = first_path {
                 app.state::<StartupFile>()
                     .with(MAIN_LABEL, |file| *file = Some(path));
                 app.state::<WindowKind>()
@@ -382,16 +413,25 @@ pub fn run() {
                 restore_window_state(&window.as_ref().window(), kind);
                 setup_viewer_window(&window);
             }
+
+            // macOS: setup() 完了前に複数ファイルで起動された場合、2 件目以降を別ウィンドウで開く
+            #[cfg(target_os = "macos")]
+            for path in pending_opens {
+                open_in_viewer(app.handle(), path);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = pending_opens;
             Ok(())
         })
+        .manage(PendingOpens(Mutex::new(Vec::new())))
         .manage(StartupFile::new())
         .manage(StartupListing::new())
-        .manage(ArchiveCache(Mutex::new(None)))
+        .manage(ArchiveCache::new())
         .manage(PendingPosition::new())
         .manage(WindowKind::new())
         .manage(AspectLock::new())
         .manage(FolderWatcher::new())
-        .manage(MkvStreams(PerWindow::new()))
+        .manage(MkvStreams::new())
         .manage(ffmpeg_stream::FfmpegEncoderCache::new())
         .manage(info::InfoTargetState(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![

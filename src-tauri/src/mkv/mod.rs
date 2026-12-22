@@ -63,17 +63,27 @@ impl VideoStream {
 type MkvStreamEntry = (u64, StreamControl, std::sync::Arc<Mutex<VideoStream>>);
 
 /// ウィンドウごとに開いている動画ストリーム（1 ウィンドウ 1 本。開き直したら前のものは閉じる）
-pub(crate) struct MkvStreams(pub(crate) PerWindow<Option<MkvStreamEntry>>);
+pub(crate) struct MkvStreams {
+    pub(crate) entries: PerWindow<Option<MkvStreamEntry>>,
+    open_gens: PerWindow<u64>,
+}
 
 static NEXT_MKV_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl MkvStreams {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: PerWindow::new(),
+            open_gens: PerWindow::new(),
+        }
+    }
+
     pub(crate) fn get(
         &self,
         label: &str,
         id: u64,
     ) -> Result<std::sync::Arc<Mutex<VideoStream>>, String> {
-        self.0
+        self.entries
             .with(label, |s| {
                 s.as_ref()
                     .filter(|(i, _, _)| *i == id)
@@ -83,12 +93,46 @@ impl MkvStreams {
             .ok_or_else(|| "動画はもう閉じています".to_string())
     }
 
-    pub(crate) fn remove_window(&self, label: &str) {
-        let old = self
+    /// 新しいオープン処理の世代番号を発行する（前のオープン処理は完了時に破棄される）
+    fn begin_open(&self, label: &str) -> u64 {
+        let open_id = NEXT_MKV_ID.fetch_add(1, AtomicOrdering::Relaxed);
+        self.open_gens.with(label, |g| *g = open_id);
+        open_id
+    }
+
+    /// 世代が一致しウィンドウがまだ開いている場合のみ登録する。
+    /// 競合して古くなった場合やウィンドウが閉じられていた場合は即座に中断して false を返す
+    fn commit_open(&self, label: &str, open_id: u64, entry: MkvStreamEntry) -> bool {
+        let is_current = self
+            .open_gens
             .0
+            .lock()
+            .ok()
+            .and_then(|map| map.get(label).copied())
+            == Some(open_id);
+        if !is_current {
+            entry.1.cancel();
+            return false;
+        }
+        let old = self
+            .entries
+            .with(label, |s| {
+                s.replace(entry).map(|(_, old_control, _)| old_control)
+            })
+            .flatten();
+        if let Some(old_control) = old {
+            old_control.cancel();
+        }
+        true
+    }
+
+    pub(crate) fn remove_window(&self, label: &str) {
+        self.open_gens.remove(label);
+        let old = self
+            .entries
             .with(label, |s| s.take().map(|(_, control, _)| control))
             .flatten();
-        self.0.remove(label);
+        self.entries.remove(label);
         if let Some(control) = old {
             control.cancel();
         }
@@ -130,22 +174,18 @@ pub(crate) fn mkv_open(
     audio: Option<i64>,
     transcode: Option<bool>,
 ) -> Result<MkvOpened, String> {
+    let label = window.label();
+    let open_id = streams.begin_open(label);
     let (stream, mut opened) = MkvStream::open_with_options(Path::new(&path), audio, transcode)?;
-    opened.id = NEXT_MKV_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    opened.id = open_id;
     let control = StreamControl::from_abort(stream.abort_flag());
     let entry = (
         opened.id,
         control,
         std::sync::Arc::new(Mutex::new(VideoStream::Remux(Box::new(stream)))),
     );
-    let old = streams
-        .0
-        .with(window.label(), |s| {
-            s.replace(entry).map(|(_, old_control, _)| old_control)
-        })
-        .flatten();
-    if let Some(old_control) = old {
-        old_control.cancel();
+    if !streams.commit_open(label, open_id, entry) {
+        return Err("動画の切り替えにより読み込みを中断しました".to_string());
     }
     Ok(opened)
 }
@@ -164,6 +204,8 @@ pub(crate) fn ffmpeg_open(
         .ok_or_else(|| "FFmpeg のパスが設定されていません".to_string())?;
     let streams = app.state::<MkvStreams>();
     let cache = app.state::<FfmpegEncoderCache>();
+    let label = window.label();
+    let open_id = streams.begin_open(label);
     let (stream, mut opened) = FfmpegStream::open(
         &ffmpeg_path,
         &cache,
@@ -171,21 +213,15 @@ pub(crate) fn ffmpeg_open(
         audio,
         video_copy.unwrap_or(false),
     )?;
-    opened.id = NEXT_MKV_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    opened.id = open_id;
     let control = stream.control();
     let entry = (
         opened.id,
         control,
         std::sync::Arc::new(Mutex::new(VideoStream::Ffmpeg(Box::new(stream)))),
     );
-    let old = streams
-        .0
-        .with(window.label(), |s| {
-            s.replace(entry).map(|(_, old_control, _)| old_control)
-        })
-        .flatten();
-    if let Some(old_control) = old {
-        old_control.cancel();
+    if !streams.commit_open(label, open_id, entry) {
+        return Err("動画の切り替えにより読み込みを中断しました".to_string());
     }
     Ok(opened)
 }
@@ -237,7 +273,7 @@ pub(crate) fn mkv_read(
 #[tauri::command]
 pub(crate) fn mkv_cancel_read(window: tauri::Window, streams: State<MkvStreams>, id: u64) {
     let control = streams
-        .0
+        .entries
         .with(window.label(), |s| {
             s.as_ref()
                 .filter(|(cur_id, _, _)| *cur_id == id)
@@ -253,7 +289,7 @@ pub(crate) fn mkv_cancel_read(window: tauri::Window, streams: State<MkvStreams>,
 #[tauri::command]
 pub(crate) fn mkv_close(window: tauri::Window, streams: State<MkvStreams>, id: u64) {
     let control = streams
-        .0
+        .entries
         .with(window.label(), |s| {
             s.take_if(|(i, _, _)| *i == id)
                 .map(|(_, control, _)| control)

@@ -3,7 +3,7 @@ use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -14,6 +14,9 @@ use crate::mkv::remux::{MkvOpened, RemuxAudioTrack};
 
 /// FFmpeg の事前プローブ・能力確認のタイムアウト
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// FFmpeg の起動（moov および先頭断片の受信）タイムアウト
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// MP4 トップレベルボックス 1 個あたりの読み取り上限（64 MiB）。
 /// 壊れたデータで際限なくメモリを確保しないためのガード
@@ -118,13 +121,26 @@ impl FfmpegEncoderCache {
         Ok(profile)
     }
 
-    /// 実際にフレーム出力に成功した映像エンコーダを記憶し、次回以降 1 発で起動できるようにする
+    /// 実際にフレーム出力に成功した映像エンコーダを記憶し、次回以降 1 発で起動できるようにする。
+    /// 優先順位の高いエンコーダ（HW 等）が既に動いている場合は、1 度のフォールバックで格下げしない
     pub(crate) fn remember_working_video_encoder(&self, ffmpeg_path: &Path, encoder: &str) {
+        let rank = |name: &str| {
+            VIDEO_ENCODER_PRIORITY
+                .iter()
+                .position(|&p| p == name)
+                .unwrap_or(usize::MAX)
+        };
         if let Ok(mut guard) = self.0.lock()
             && let Some(cached) = guard.as_mut()
             && cached.path == ffmpeg_path
         {
-            cached.working_video_encoder = Some(encoder.to_string());
+            let should_replace = cached
+                .working_video_encoder
+                .as_deref()
+                .is_none_or(|cur| rank(encoder) < rank(cur));
+            if should_replace {
+                cached.working_video_encoder = Some(encoder.to_string());
+            }
         }
     }
 }
@@ -160,14 +176,21 @@ impl StreamControl {
 
     /// 中断フラグを立て、FFmpeg 子プロセスが動いていれば即座に終了させてパイプ読み取りを解放する
     pub(crate) fn cancel(&self) {
-        self.abort.store(true, Ordering::Relaxed);
+        self.abort.store(true, Ordering::Release);
         if let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
+            && let Some(child) = guard.take()
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            reap_child(child);
         }
     }
+}
+
+/// 子プロセスを即座に終了させ、wait() の完了待ちは別スレッドで非同期に回収する
+fn reap_child(mut child: Child) {
+    let _ = child.kill();
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// `ffmpeg -hide_banner -nostdin -i <path>` から抽出した動画メタ情報
@@ -364,9 +387,9 @@ pub(crate) fn build_ffmpeg_args(
     args.push("-i".to_string());
     args.push(input_path.to_string_lossy().into_owned());
 
-    // 映像は先頭の映像ストリーム、音声は指定されたトラックのみ（字幕・データは除外）
+    // 映像は先頭の映像ストリーム（大文字 V でカバー画像を除外）、音声は指定されたトラックのみ（字幕・データは除外）
     args.push("-map".to_string());
-    args.push("0:v:0".to_string());
+    args.push("0:V:0".to_string());
     if let (Some(idx), Some(_)) = (audio_index, audio_encoder) {
         args.push("-map".to_string());
         args.push(format!("0:a:{idx}"));
@@ -520,12 +543,12 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
 /// バッファ内の子ボックスを順に返すイテレータ `(kind, body_slice)`
 fn iter_child_boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
     let mut out = Vec::new();
-    let mut pos = 0;
-    while pos + 8 <= data.len() {
+    let mut pos = 0usize;
+    while pos.checked_add(8).is_some_and(|e| e <= data.len()) {
         let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
         let kind = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
         let (size, hdr) = if size32 == 1 {
-            if pos + 16 > data.len() {
+            if pos.checked_add(16).is_none_or(|e| e > data.len()) {
                 break;
             }
             let s64 = u64::from_be_bytes([
@@ -538,10 +561,13 @@ fn iter_child_boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
                 data[pos + 14],
                 data[pos + 15],
             ]);
-            if s64 < 16 {
+            let Ok(size) = usize::try_from(s64) else {
+                break;
+            };
+            if size < 16 {
                 break;
             }
-            (s64 as usize, 16usize)
+            (size, 16usize)
         } else if size32 == 0 {
             (data.len() - pos, 8usize)
         } else if (size32 as usize) < 8 {
@@ -549,13 +575,28 @@ fn iter_child_boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
         } else {
             (size32 as usize, 8usize)
         };
-        if pos + size > data.len() {
+        let Some(end) = pos.checked_add(size) else {
+            break;
+        };
+        if end > data.len() {
             break;
         }
-        out.push((kind, &data[pos + hdr..pos + size]));
-        pos += size;
+        out.push((kind, &data[pos + hdr..end]));
+        pos = end;
     }
     out
+}
+
+/// ボックス先頭バイトから本体開始オフセット（通常 8 / 64bit 拡張 16）を返す
+fn box_header_len(box_bytes: &[u8]) -> Option<usize> {
+    if box_bytes.len() < 8 {
+        return None;
+    }
+    if box_bytes[..4] == [0, 0, 0, 1] {
+        (box_bytes.len() >= 16).then_some(16)
+    } else {
+        Some(8)
+    }
 }
 
 /// `moov` ボックスから取り出した MSE 用のコーデック文字列とトラック別 timescale
@@ -568,11 +609,7 @@ pub(crate) struct MoovInfo {
 
 /// `moov` ボックス本体（ヘッダ含む）から track_id ごとの timescale と `avc1.PPCCLL` を抽出する
 pub(crate) fn parse_moov_info(moov_box: &[u8]) -> MoovInfo {
-    let body = if moov_box.len() >= 8 {
-        &moov_box[8..]
-    } else {
-        &[]
-    };
+    let body = box_header_len(moov_box).map_or(&[][..], |h| &moov_box[h..]);
     let mut video_codec: Option<String> = None;
     let mut has_audio = false;
     let mut timescales = Vec::new();
@@ -678,13 +715,18 @@ pub(crate) fn parse_moov_info(moov_box: &[u8]) -> MoovInfo {
 }
 
 /// シーク後に FFmpeg が 0 基準で出力した `moof` の `tfdt`（baseMediaDecodeTime）へ
-/// シーク時刻ぶんのオフセットを in-place で加算する（バイト長は変えない）
-pub(crate) fn shift_moof_tfdt(moof_box: &mut [u8], timescales: &[(u32, u32)], offset_sec: f64) {
+/// シーク時刻ぶんのオフセットを加算する。v0 (32bit) が `u32::MAX` を超える場合は v1 (64bit) へ
+/// 昇格させ、`tfdt` / `traf` / `moof` サイズと `trun` の `data_offset` を補正する
+pub(crate) fn shift_moof_tfdt(moof_box: &mut Vec<u8>, timescales: &[(u32, u32)], offset_sec: f64) {
     if offset_sec <= 0.0 || moof_box.len() < 8 || &moof_box[4..8] != b"moof" {
         return;
     }
-    let mut pos = 8;
-    while pos + 8 <= moof_box.len() {
+    let Some(hdr_len) = box_header_len(moof_box) else {
+        return;
+    };
+    let mut pos = hdr_len;
+    let mut total_growth = 0usize;
+    while pos.checked_add(8).is_some_and(|e| e <= moof_box.len()) {
         let size = u32::from_be_bytes([
             moof_box[pos],
             moof_box[pos + 1],
@@ -697,104 +739,204 @@ pub(crate) fn shift_moof_tfdt(moof_box: &mut [u8], timescales: &[(u32, u32)], of
             moof_box[pos + 6],
             moof_box[pos + 7],
         ];
-        if size < 8 || pos + size > moof_box.len() {
+        if size < 8 || pos.checked_add(size).is_none_or(|e| e > moof_box.len()) {
             break;
         }
+        let mut next_size = size;
         if &kind == b"traf" {
-            shift_traf_tfdt(&mut moof_box[pos + 8..pos + size], timescales, offset_sec);
+            let growth = shift_traf_tfdt(moof_box, pos, size, timescales, offset_sec);
+            next_size += growth;
+            total_growth += growth;
         }
-        pos += size;
+        pos += next_size;
+    }
+
+    if total_growth > 0 {
+        // moof 全体のサイズを更新
+        if hdr_len == 8 {
+            let new_moof = moof_box.len() as u32;
+            moof_box[0..4].copy_from_slice(&new_moof.to_be_bytes());
+        } else if hdr_len == 16 {
+            let new_moof = moof_box.len() as u64;
+            moof_box[8..16].copy_from_slice(&new_moof.to_be_bytes());
+        }
+        // moof のバイト長が増えたぶん、各 traf 内の trun.data_offset を増やす
+        let delta_off = total_growth as i32;
+        let mut p = hdr_len;
+        while p.checked_add(8).is_some_and(|e| e <= moof_box.len()) {
+            let size = u32::from_be_bytes([
+                moof_box[p],
+                moof_box[p + 1],
+                moof_box[p + 2],
+                moof_box[p + 3],
+            ]) as usize;
+            let kind = [
+                moof_box[p + 4],
+                moof_box[p + 5],
+                moof_box[p + 6],
+                moof_box[p + 7],
+            ];
+            if size < 8 || p.checked_add(size).is_none_or(|e| e > moof_box.len()) {
+                break;
+            }
+            if &kind == b"traf" {
+                let mut q = p + 8;
+                let traf_end = p + size;
+                while q.checked_add(8).is_some_and(|e| e <= traf_end) {
+                    let csize = u32::from_be_bytes([
+                        moof_box[q],
+                        moof_box[q + 1],
+                        moof_box[q + 2],
+                        moof_box[q + 3],
+                    ]) as usize;
+                    let ckind = [
+                        moof_box[q + 4],
+                        moof_box[q + 5],
+                        moof_box[q + 6],
+                        moof_box[q + 7],
+                    ];
+                    if csize < 8 || q.checked_add(csize).is_none_or(|e| e > traf_end) {
+                        break;
+                    }
+                    if &ckind == b"trun" && csize >= 20 {
+                        let flags = u32::from_be_bytes([
+                            0,
+                            moof_box[q + 9],
+                            moof_box[q + 10],
+                            moof_box[q + 11],
+                        ]);
+                        if flags & 0x01 != 0 {
+                            let cur = i32::from_be_bytes([
+                                moof_box[q + 16],
+                                moof_box[q + 17],
+                                moof_box[q + 18],
+                                moof_box[q + 19],
+                            ]);
+                            let updated = cur.saturating_add(delta_off);
+                            moof_box[q + 16..q + 20].copy_from_slice(&updated.to_be_bytes());
+                        }
+                    }
+                    q += csize;
+                }
+            }
+            p += size;
+        }
     }
 }
 
-fn shift_traf_tfdt(traf_body: &mut [u8], timescales: &[(u32, u32)], offset_sec: f64) {
+/// 1 つの `traf` 内の `tfdt` をシフトする。v0 -> v1 昇格で増えたバイト数（0 または 4）を返す
+fn shift_traf_tfdt(
+    moof_box: &mut Vec<u8>,
+    traf_pos: usize,
+    traf_size: usize,
+    timescales: &[(u32, u32)],
+    offset_sec: f64,
+) -> usize {
+    let traf_start = traf_pos + 8;
+    let traf_end = traf_pos + traf_size;
+
     // 1 パス目: tfhd から track_id を取得
     let mut track_id: Option<u32> = None;
-    let mut pos = 0;
-    while pos + 8 <= traf_body.len() {
+    let mut pos = traf_start;
+    while pos.checked_add(8).is_some_and(|e| e <= traf_end) {
         let size = u32::from_be_bytes([
-            traf_body[pos],
-            traf_body[pos + 1],
-            traf_body[pos + 2],
-            traf_body[pos + 3],
+            moof_box[pos],
+            moof_box[pos + 1],
+            moof_box[pos + 2],
+            moof_box[pos + 3],
         ]) as usize;
         let kind = [
-            traf_body[pos + 4],
-            traf_body[pos + 5],
-            traf_body[pos + 6],
-            traf_body[pos + 7],
+            moof_box[pos + 4],
+            moof_box[pos + 5],
+            moof_box[pos + 6],
+            moof_box[pos + 7],
         ];
-        if size < 8 || pos + size > traf_body.len() {
+        if size < 8 || pos.checked_add(size).is_none_or(|e| e > traf_end) {
             break;
         }
         if &kind == b"tfhd" && size >= 16 {
             track_id = Some(u32::from_be_bytes([
-                traf_body[pos + 12],
-                traf_body[pos + 13],
-                traf_body[pos + 14],
-                traf_body[pos + 15],
+                moof_box[pos + 12],
+                moof_box[pos + 13],
+                moof_box[pos + 14],
+                moof_box[pos + 15],
             ]));
             break;
         }
         pos += size;
     }
 
-    let Some(tid) = track_id else { return };
+    let Some(tid) = track_id else { return 0 };
     let Some(&(_, timescale)) = timescales.iter().find(|&&(id, _)| id == tid) else {
-        return;
+        return 0;
     };
     let delta = (offset_sec * timescale as f64).round().max(0.0) as u64;
     if delta == 0 {
-        return;
+        return 0;
     }
 
     // 2 パス目: tfdt の baseMediaDecodeTime に delta を加算
-    pos = 0;
-    while pos + 8 <= traf_body.len() {
+    pos = traf_start;
+    while pos.checked_add(8).is_some_and(|e| e <= traf_end) {
         let size = u32::from_be_bytes([
-            traf_body[pos],
-            traf_body[pos + 1],
-            traf_body[pos + 2],
-            traf_body[pos + 3],
+            moof_box[pos],
+            moof_box[pos + 1],
+            moof_box[pos + 2],
+            moof_box[pos + 3],
         ]) as usize;
         let kind = [
-            traf_body[pos + 4],
-            traf_body[pos + 5],
-            traf_body[pos + 6],
-            traf_body[pos + 7],
+            moof_box[pos + 4],
+            moof_box[pos + 5],
+            moof_box[pos + 6],
+            moof_box[pos + 7],
         ];
-        if size < 8 || pos + size > traf_body.len() {
+        if size < 8 || pos.checked_add(size).is_none_or(|e| e > traf_end) {
             break;
         }
         if &kind == b"tfdt" && size >= 16 {
-            let version = traf_body[pos + 8];
+            let version = moof_box[pos + 8];
             if version == 1 && size >= 20 {
                 let cur = u64::from_be_bytes([
-                    traf_body[pos + 12],
-                    traf_body[pos + 13],
-                    traf_body[pos + 14],
-                    traf_body[pos + 15],
-                    traf_body[pos + 16],
-                    traf_body[pos + 17],
-                    traf_body[pos + 18],
-                    traf_body[pos + 19],
+                    moof_box[pos + 12],
+                    moof_box[pos + 13],
+                    moof_box[pos + 14],
+                    moof_box[pos + 15],
+                    moof_box[pos + 16],
+                    moof_box[pos + 17],
+                    moof_box[pos + 18],
+                    moof_box[pos + 19],
                 ]);
                 let next = cur.saturating_add(delta);
-                traf_body[pos + 12..pos + 20].copy_from_slice(&next.to_be_bytes());
+                moof_box[pos + 12..pos + 20].copy_from_slice(&next.to_be_bytes());
+                return 0;
             } else if version == 0 {
                 let cur = u32::from_be_bytes([
-                    traf_body[pos + 12],
-                    traf_body[pos + 13],
-                    traf_body[pos + 14],
-                    traf_body[pos + 15],
+                    moof_box[pos + 12],
+                    moof_box[pos + 13],
+                    moof_box[pos + 14],
+                    moof_box[pos + 15],
                 ]) as u64;
-                let next = cur.saturating_add(delta).min(u32::MAX as u64) as u32;
-                traf_body[pos + 12..pos + 16].copy_from_slice(&next.to_be_bytes());
+                let next = cur.saturating_add(delta);
+                if next <= u32::MAX as u64 {
+                    moof_box[pos + 12..pos + 16].copy_from_slice(&(next as u32).to_be_bytes());
+                    return 0;
+                }
+                // 32bit を超える場合は v1 (64bit) へ昇格させて時刻の張り付きを防ぐ
+                let new_tfdt_size = (size + 4) as u32;
+                let new_traf_size = (traf_size + 4) as u32;
+                moof_box[pos..pos + 4].copy_from_slice(&new_tfdt_size.to_be_bytes());
+                moof_box[pos + 8] = 1;
+                let be = next.to_be_bytes();
+                moof_box[pos + 12..pos + 16].copy_from_slice(&be[..4]);
+                moof_box.splice(pos + 16..pos + 16, be[4..].iter().copied());
+                moof_box[traf_pos..traf_pos + 4].copy_from_slice(&new_traf_size.to_be_bytes());
+                return 4;
             }
             break;
         }
         pos += size;
     }
+    0
 }
 
 /// 実行中の FFmpeg 子プロセスと、MSE 向け fMP4 断片の読み取り状態
@@ -934,24 +1076,64 @@ impl FfmpegStream {
 
     /// 最初の `moov` と 1 断片目まで読み、エンコーダが実機で動作するか確かめる
     fn start_and_verify(&mut self) -> Result<MoovInfo, String> {
-        let (init, moov_info) = self.spawn_and_read_init(0.0)?;
-        self.init = init;
-        self.timescales = moov_info.timescales.clone();
-        // 最初の 1 断片を読んで HW エンコーダの初期化失敗を確実に検出する
-        let first = self
-            .read_next_fragment_raw()
-            .map_err(|e| self.with_stderr(e.to_string()))?;
-        if first.is_empty() {
-            return Err(self.with_stderr("映像データが出力されませんでした".to_string()));
+        let control = self.control.clone();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let timed_out_bg = timed_out.clone();
+        let done_bg = done.clone();
+        thread::spawn(move || {
+            let (lock, cvar) = &*done_bg;
+            let guard = match lock.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            let (guard, wait_res) = match cvar.wait_timeout_while(guard, STARTUP_TIMEOUT, |d| !*d) {
+                Ok(res) => res,
+                Err(e) => e.into_inner(),
+            };
+            if !*guard && wait_res.timed_out() {
+                timed_out_bg.store(true, Ordering::Release);
+                control.cancel();
+            }
+        });
+
+        struct WatchdogGuard(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for WatchdogGuard {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.0;
+                if let Ok(mut d) = lock.lock() {
+                    *d = true;
+                    cvar.notify_all();
+                }
+            }
         }
-        self.pending_fragment = Some(first);
-        Ok(moov_info)
+        let _watchdog = WatchdogGuard(done);
+
+        let result = (|| {
+            let (init, moov_info) = self.spawn_and_read_init(0.0)?;
+            self.init = init;
+            self.timescales = moov_info.timescales.clone();
+            // 最初の 1 断片を読んで HW エンコーダの初期化失敗を確実に検出する
+            let first = self
+                .read_next_fragment_raw()
+                .map_err(|e| self.with_stderr(e.to_string()))?;
+            if first.is_empty() {
+                return Err(self.with_stderr("映像データが出力されませんでした".to_string()));
+            }
+            self.pending_fragment = Some(first);
+            Ok(moov_info)
+        })();
+
+        if timed_out.load(Ordering::Acquire) {
+            return Err("FFmpeg の起動がタイムアウトしました".to_string());
+        }
+        result
     }
 
     /// 指定秒数へシークし、FFmpeg をその位置から起動し直す
     pub(crate) fn seek(&mut self, time: f64) -> io::Result<f64> {
         self.stop_child();
-        self.control.abort.store(false, Ordering::Relaxed);
+        self.control.abort.store(false, Ordering::Release);
         self.pending_fragment = None;
         self.eof = false;
         self.base_offset_sec = if time.is_finite() && time > 0.0 {
@@ -969,7 +1151,7 @@ impl FfmpegStream {
 
     /// 次の断片（moof + mdat）を読む。終端または中断時は空 Vec を返す
     pub(crate) fn read_fragment(&mut self) -> io::Result<Vec<u8>> {
-        if self.control.abort.load(Ordering::Relaxed) {
+        if self.control.abort.load(Ordering::Acquire) {
             return Ok(Vec::new());
         }
         if let Some(frag) = self.pending_fragment.take() {
@@ -983,6 +1165,9 @@ impl FfmpegStream {
 
     fn spawn_and_read_init(&mut self, seek_sec: f64) -> Result<(Vec<u8>, MoovInfo), String> {
         self.stop_child();
+        if self.control.abort.load(Ordering::Acquire) {
+            return Err("FFmpeg の起動が中断されました".to_string());
+        }
         let args = build_ffmpeg_args(
             &self.input_path,
             seek_sec,
@@ -1028,20 +1213,34 @@ impl FfmpegStream {
                         let drop_len = acc.len() - STDERR_TAIL_BYTES;
                         acc.drain(..drop_len);
                     }
-                }
-                if let Ok(mut guard) = stderr_tail.lock() {
-                    *guard = String::from_utf8_lossy(&acc).trim().to_string();
+                    if let Ok(mut guard) = stderr_tail.lock() {
+                        *guard = String::from_utf8_lossy(&acc).trim().to_string();
+                    }
                 }
             });
         }
 
-        if let Ok(mut guard) = self.control.child.lock() {
-            *guard = Some(child);
+        match self.control.child.lock() {
+            Ok(mut guard) => {
+                if self.control.abort.load(Ordering::Acquire) {
+                    drop(guard);
+                    reap_child(child);
+                    return Err("FFmpeg の起動が中断されました".to_string());
+                }
+                *guard = Some(child);
+            }
+            Err(_) => {
+                reap_child(child);
+                return Err("FFmpeg の状態管理が壊れています".to_string());
+            }
         }
         self.reader = Some(BufReader::with_capacity(64 * 1024, stdout));
 
         let mut init = Vec::new();
         loop {
+            if self.control.abort.load(Ordering::Acquire) {
+                return Err("FFmpeg の起動が中断されました".to_string());
+            }
             let read_res = {
                 let reader = self
                     .reader

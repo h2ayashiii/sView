@@ -80,6 +80,7 @@ pub(crate) struct CommandOutput {
     pub(crate) success: bool,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
+    pub(crate) stdout_truncated: bool,
 }
 
 /// 入力されたパスの前後空白および両端の引用符（エクスプローラーの「パスのコピー」等）を取り除く
@@ -203,25 +204,38 @@ pub(crate) fn validate_ffmpeg_path(path: &Path) -> Result<(), (&'static str, Str
     Ok(())
 }
 
-/// 上限バイト数まで読み取り、残りは破棄して子プロセスのパイプ詰まりを防ぐ
-fn read_capped<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+/// 上限バイト数まで読み取り、残りは破棄して子プロセスのパイプ詰まりを防ぐ。
+/// 戻り値は (読み取ったバイト列, 上限を超えて切り捨てたか)
+fn read_capped<R: Read>(mut reader: R, limit: usize) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
     let mut limited = (&mut reader).take(limit as u64);
     let _ = limited.read_to_end(&mut buf);
+    let mut truncated = false;
     let mut drain = [0u8; 4096];
     while let Ok(n) = reader.read(&mut drain) {
         if n == 0 {
             break;
         }
+        truncated = true;
     }
-    buf
+    (buf, truncated)
 }
 
-/// シェルを経由せず外部コマンドを直接起動し、タイムアウト付きで出力を集める
+/// シェルを経由せず外部コマンドを直接起動し、タイムアウト付きで出力を集める（既定上限 1 MiB）
 pub(crate) fn run_command_with_timeout(
     path: &Path,
     args: &[&str],
     timeout: Duration,
+) -> Result<CommandOutput, RunError> {
+    run_command_with_timeout_capped(path, args, timeout, MAX_OUTPUT_BYTES)
+}
+
+/// stdout の最大読み取りバイト数を指定して外部コマンドを実行する
+pub(crate) fn run_command_with_timeout_capped(
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout_bytes: usize,
 ) -> Result<CommandOutput, RunError> {
     let mut cmd = Command::new(path);
     cmd.args(args)
@@ -244,12 +258,12 @@ pub(crate) fn run_command_with_timeout(
     let stderr_pipe = child.stderr.take();
     let stdout_thread = thread::spawn(move || {
         stdout_pipe
-            .map(|r| read_capped(r, MAX_OUTPUT_BYTES))
+            .map(|r| read_capped(r, max_stdout_bytes))
             .unwrap_or_default()
     });
     let stderr_thread = thread::spawn(move || {
         stderr_pipe
-            .map(|r| read_capped(r, MAX_OUTPUT_BYTES))
+            .map(|r| read_capped(r, MAX_OUTPUT_BYTES).0)
             .unwrap_or_default()
     });
 
@@ -260,18 +274,23 @@ pub(crate) fn run_command_with_timeout(
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
+                    // 子孫プロセスがパイプを保持している場合に join() が永久ブロックしないよう切り離す
+                    thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    drop(stdout_thread);
+                    drop(stderr_thread);
                     return Err(RunError::Timeout);
                 }
                 thread::sleep(Duration::from_millis(15));
             }
             Err(e) => {
                 let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                drop(stdout_thread);
+                drop(stderr_thread);
                 return Err(RunError::Spawn(format!(
                     "プロセスの状態を確認できませんでした: {e}"
                 )));
@@ -279,13 +298,14 @@ pub(crate) fn run_command_with_timeout(
         }
     };
 
-    let stdout = stdout_thread.join().unwrap_or_default();
+    let (stdout, stdout_truncated) = stdout_thread.join().unwrap_or_default();
     let stderr = stderr_thread.join().unwrap_or_default();
     Ok(CommandOutput {
         status_code: status.code(),
         success: status.success(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        stdout_truncated,
     })
 }
 

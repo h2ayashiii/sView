@@ -372,7 +372,7 @@ fn startup_listing_is_used_once_for_the_same_open() {
     fs::write(dir.join("a.mp4"), b"").unwrap();
     fs::write(dir.join("sub").join("c.mp3"), b"").unwrap();
     let path = dir.to_string_lossy().into_owned();
-    let cache = ArchiveCache(Mutex::new(None));
+    let cache = ArchiveCache::new();
     // フォルダは並べたとき先頭に来るファイルの種類
     let listing = list_path(&path, None, None, &cache).unwrap();
     assert_eq!(listing.kind, Some(MediaKind::Video));
@@ -1498,6 +1498,8 @@ fn codec_strings_follow_the_mp4_rules() {
         parse_aac_config(&[0x2B, 0x92, 0x08, 0x00]),
         Some((5, 22050, 1024))
     );
+    // samplingFrequencyIndex = 15 (0x0F) で明示的な周波数 0 の場合は拒否する
+    assert_eq!(parse_aac_config(&[0x17, 0x80, 0x00, 0x00, 0x00]), None);
     assert_eq!(
         legacy_aac_config("A_AAC/MPEG4/LC", 48000, 2),
         Some(vec![0x11, 0x90])
@@ -1648,7 +1650,7 @@ fn archive_listing_and_single_entry_read() {
         w.finish().unwrap();
     }
 
-    let cache = ArchiveCache(Mutex::new(None));
+    let cache = ArchiveCache::new();
     let list = list_archive_images(&path, &cache).unwrap();
     assert_eq!(list.images, vec!["b/img2.png", "b/img3.png", "b/img10.png"]);
     assert_eq!(list.kind, Some(MediaKind::Image));
@@ -2668,7 +2670,7 @@ fn webm_opus_dops_roundtrip_and_cluster_splitting() {
 // ---- ファイルの情報 ----
 
 fn info_of(path: &Path, entry: Option<&str>) -> crate::info::MediaInfo {
-    crate::info::collect_media_info(path, entry, &ArchiveCache(Mutex::new(None))).unwrap()
+    crate::info::collect_media_info(path, entry, &ArchiveCache::new()).unwrap()
 }
 
 fn info_value<'a>(info: &'a crate::info::MediaInfo, section: &str, label: &str) -> Option<&'a str> {
@@ -3017,12 +3019,8 @@ fn info_reads_image_inside_archive() {
     );
     assert_eq!(info_value(&info, "撮影情報", "機種"), Some("EOS R5"));
     assert!(
-        crate::info::collect_media_info(
-            &zip_path,
-            Some("missing.jpg"),
-            &ArchiveCache(Mutex::new(None))
-        )
-        .is_err()
+        crate::info::collect_media_info(&zip_path, Some("missing.jpg"), &ArchiveCache::new())
+            .is_err()
     );
     let _ = fs::remove_dir_all(&dir);
 }

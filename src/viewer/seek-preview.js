@@ -54,7 +54,7 @@ function defaultMakeThumbnail(srcUrl, maxPx = THUMB_MAX_PX) {
       ctx.drawImage(image, 0, 0, tw, th);
       image.onload = null;
       image.onerror = null;
-      image.src = "";
+      image.removeAttribute("src");
       canvas.toBlob(
         (blob) => {
           // WebKit 等で canvas の GPU テクスチャが GC まで残るのを防ぐ

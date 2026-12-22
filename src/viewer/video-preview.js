@@ -50,6 +50,7 @@ export function createVideoPreview({
   const inflight = new Map();
   let timer = null;
   let requestToken = 0;
+  let generation = 0;
   /** @type {string | null} */
   let pendingKey = null;
   /** @type {((url: string | null) => void) | null} */
@@ -77,8 +78,10 @@ export function createVideoPreview({
     }
     const running = inflight.get(key);
     if (running) return running;
+    const gen = generation;
     const promise = invoke("video_thumbnail", { path, time: bucket })
       .then((raw) => {
+        if (gen !== generation) return null;
         const bytes = toBytes(raw);
         if (!bytes.byteLength) return null;
         const blob = new Blob([/** @type {BlobPart} */ (bytes)], { type: "image/jpeg" });
@@ -88,7 +91,7 @@ export function createVideoPreview({
       })
       .catch(() => null)
       .finally(() => {
-        inflight.delete(key);
+        if (inflight.get(key) === promise) inflight.delete(key);
       });
     inflight.set(key, promise);
     return promise;
@@ -125,7 +128,7 @@ export function createVideoPreview({
       return;
     }
     // 同じ時刻バケット内でカーソルがわずかに動いたときはデバウンス待ちをリセットしない
-    if (timer !== null && pendingKey === key) {
+    if (pendingKey === key && (timer !== null || inflight.has(key))) {
       pendingOnReady = onReady;
       return;
     }
@@ -155,6 +158,7 @@ export function createVideoPreview({
   }
 
   function clear() {
+    generation++;
     cancel();
     for (const url of cache.values()) revokeObjectURL(url);
     cache.clear();

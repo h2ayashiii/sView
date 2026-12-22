@@ -86,4 +86,33 @@ describe("wheel controller", () => {
     wheel.wheelVolume(70); // 合計 +140 → -0.05
     assert.deepEqual(deltas, [0.05, -0.05]);
   });
+
+  it("異常な感度値でもしきい値が下限 10 以上に保たれ無限ループしない", () => {
+    withFakeNow((advance) => {
+      let steps = 0;
+      let vols = 0;
+      const wheel = createWheelController({
+        getSensitivity: () => 999,
+        changeVolumeBy: () => {
+          vols++;
+        },
+        volumeStep: 0.05,
+      });
+      wheel.wheelStep(
+        10,
+        () => steps++,
+        () => steps--
+      );
+      advance(50);
+      wheel.wheelStep(
+        25,
+        () => steps++,
+        () => steps--
+      );
+      assert.equal(steps, 3);
+
+      wheel.wheelVolume(-25);
+      assert.equal(vols, 2);
+    });
+  });
 });

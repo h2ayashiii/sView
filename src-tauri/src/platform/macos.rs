@@ -287,8 +287,10 @@ pub(crate) mod mac_pointer {
 /// Resized が届いてから set_size で直すやり方は、tao の set_size が後から非同期で効くため、
 /// OS の大きさとこちらの大きさが交互に描かれてちらつき、角では縦横比も崩れていた
 pub(crate) mod mac_sizing {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::{Mutex, OnceLock};
 
+    use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
     use objc2::{msg_send, sel};
@@ -305,6 +307,8 @@ pub(crate) mod mac_sizing {
 
     /// メソッドを足し終えたら入る（delegate のクラスはどのウィンドウも共通なので、足すのは 1 回だけ）
     static APP: OnceLock<AppHandle> = OnceLock::new();
+    /// add_method の初回結果を保持し、片方だけ成功した後に再試行が壊れ続けないようにする
+    static INSTALL_METHODS: OnceLock<Result<(), String>> = OnceLock::new();
     /// 取り付けたビューアのウィンドウ（NSWindow のアドレスとラベル）。delegate のクラスは
     /// 設定ウィンドウなどとも共通なので、呼ばれたのがどのビューアかをこれで見分ける。
     /// ウィンドウを閉じたら uninstall で外す
@@ -312,7 +316,7 @@ pub(crate) mod mac_sizing {
 
     fn viewer_of(
         sender: *mut AnyObject,
-    ) -> Option<(&'static AppHandle, String, &'static NSWindow)> {
+    ) -> Option<(&'static AppHandle, String, Retained<NSWindow>)> {
         let app = APP.get()?;
         if sender.is_null() {
             return None;
@@ -324,7 +328,8 @@ pub(crate) mod mac_sizing {
             .find(|(addr, _)| *addr == sender as usize)
             .map(|(_, label)| label.clone())?;
         // SAFETY: 一覧にあるのは閉じていないウィンドウだけで、delegate はメインスレッドで呼ばれる
-        Some((app, label, unsafe { &*sender.cast::<NSWindow>() }))
+        let window = unsafe { Retained::retain(sender.cast::<NSWindow>()) }?;
+        Some((app, label, window))
     }
 
     /// 引っ張り始め。カーソルの位置から、引っ張られている辺を決めて覚える
@@ -333,27 +338,36 @@ pub(crate) mod mac_sizing {
         _sel: Sel,
         notification: *mut AnyObject,
     ) {
-        let object: *mut AnyObject = unsafe { msg_send![notification, object] };
-        let Some((app, label, window)) = viewer_of(object) else {
-            return;
-        };
-        let mouse = NSEvent::mouseLocation();
-        let frame = window.frame();
-        let dx = (mouse.x - frame.origin.x).min(frame.origin.x + frame.size.width - mouse.x);
-        let dy = (mouse.y - frame.origin.y).min(frame.origin.y + frame.size.height - mouse.y);
-        // どちらの辺にも近くないとき（引っ張れる範囲が思ったより広いなど）は両方を候補にする
-        let edges = match (dx <= EDGE_PX, dy <= EDGE_PX) {
-            (false, false) => (true, true),
-            edges => edges,
-        };
-        let content = window.contentRectForFrameRect(frame);
-        app.state::<AspectLock>().with(&label, |state| {
-            state.live = Some(LiveResize {
-                edges,
-                grab: LogicalSize::new(content.size.width, content.size.height),
-                pulled: (false, false),
-            });
-        });
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if notification.is_null() {
+                return;
+            }
+            let object: *mut AnyObject = unsafe { msg_send![notification, object] };
+            let Some((app, label, window)) = viewer_of(object) else {
+                return;
+            };
+            let mouse = NSEvent::mouseLocation();
+            let frame = window.frame();
+            let dx = (mouse.x - frame.origin.x).min(frame.origin.x + frame.size.width - mouse.x);
+            let dy = (mouse.y - frame.origin.y).min(frame.origin.y + frame.size.height - mouse.y);
+            // どちらの辺にも近くないとき（引っ張れる範囲が思ったより広いなど）は両方を候補にする
+            let edges = match (dx <= EDGE_PX, dy <= EDGE_PX) {
+                (false, false) => (true, true),
+                edges => edges,
+            };
+            let content = window.contentRectForFrameRect(frame);
+            let lock = app.state::<AspectLock>();
+            // AppKit から再入することがあるため try_lock でデッドロックを避ける
+            if let Ok(mut map) = lock.0.try_lock()
+                && let Some(state) = map.get_mut(&label)
+            {
+                state.live = Some(LiveResize {
+                    edges,
+                    grab: LogicalSize::new(content.size.width, content.size.height),
+                    pulled: (false, false),
+                });
+            }
+        }));
     }
 
     /// 引っ張っている最中。OS が出した大きさ（外枠）を縦横比に沿った大きさへ差し替えて返す
@@ -363,69 +377,80 @@ pub(crate) mod mac_sizing {
         sender: *mut AnyObject,
         size: NSSize,
     ) -> NSSize {
-        let Some((app, label, window)) = viewer_of(sender) else {
-            return size;
-        };
-        // 全画面への切り替え（とその解除）の間も呼ばれる。ここで縦横比へ合わせると
-        // 画面いっぱいに広がれないので、OS の大きさのまま通す
-        if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
-            return size;
-        }
-        let lock = app.state::<AspectLock>();
-        // 取れないときは今回だけ OS に任せる。同じスレッドでロックを持ったままの処理
-        // （ウィンドウの状態の問い合わせなど）の中から呼ばれることがあり、待つと落ちる
-        let Ok(mut map) = lock.0.try_lock() else {
-            return size;
-        };
-        let state = map.entry(label).or_default();
-        let Some(ratio) = state.ratio else {
-            return size;
-        };
-        // 渡されるのは外枠の大きさ。縦横比は中身に対して保つので、枠の分を除いて考える
-        let frame = window.frame();
-        let content = window.contentRectForFrameRect(frame);
-        let border_w = frame.size.width - content.size.width;
-        let border_h = frame.size.height - content.size.height;
-        let now = LogicalSize::new(size.width - border_w, size.height - border_h);
-        // 引っ張り始めが分からないときは、今の大きさを基準にする
-        let mut live = state.live.unwrap_or(LiveResize {
-            edges: (true, true),
-            grab: LogicalSize::new(content.size.width, content.size.height),
-            pulled: (false, false),
-        });
-        // 端だけを引っ張っているなら、もう一方の辺は OS が掴んだときの長さのまま渡してくる
-        live.pulled.0 |= live.edges.0 && (now.width - live.grab.width).abs() >= 0.5;
-        live.pulled.1 |= live.edges.1 && (now.height - live.grab.height).abs() >= 0.5;
-        state.live = Some(live);
-        let (horizontal, vertical) = live.pulled;
-        if !horizontal && !vertical {
-            return size;
-        }
-        let extra = state.extra;
-        let area = sizing_area(horizontal, vertical, now, ratio, extra);
-        let (width, height) = round_logical_size(sized_to_aspect(ratio, extra, area, NO_LIMIT));
-        // 続く Resized をドラッグ後の基準に使えるよう、ここで決めた大きさを覚えておく
-        let fixed: PhysicalSize<u32> =
-            LogicalSize::new(width, height).to_physical(window.backingScaleFactor());
-        state.last = fixed;
-        state.reported = fixed;
-        state.area = width * height;
-        NSSize::new((width + border_w).round(), (height + border_h).round())
+        catch_unwind(AssertUnwindSafe(|| {
+            let Some((app, label, window)) = viewer_of(sender) else {
+                return size;
+            };
+            // 全画面への切り替え（とその解除）の間も呼ばれる。ここで縦横比へ合わせると
+            // 画面いっぱいに広がれないので、OS の大きさのまま通す
+            if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+                return size;
+            }
+            let lock = app.state::<AspectLock>();
+            // 取れないときは今回だけ OS に任せる。同じスレッドでロックを持ったままの処理
+            // （ウィンドウの状態の問い合わせなど）の中から呼ばれることがあり、待つと落ちる
+            let Ok(mut map) = lock.0.try_lock() else {
+                return size;
+            };
+            let Some(state) = map.get_mut(&label) else {
+                return size;
+            };
+            let Some(ratio) = state.ratio else {
+                return size;
+            };
+            // 渡されるのは外枠の大きさ。縦横比は中身に対して保つので、枠の分を除いて考える
+            let frame = window.frame();
+            let content = window.contentRectForFrameRect(frame);
+            let border_w = frame.size.width - content.size.width;
+            let border_h = frame.size.height - content.size.height;
+            let now = LogicalSize::new(size.width - border_w, size.height - border_h);
+            // 引っ張り始めが分からないときは、今の大きさを基準にする
+            let mut live = state.live.unwrap_or(LiveResize {
+                edges: (true, true),
+                grab: LogicalSize::new(content.size.width, content.size.height),
+                pulled: (false, false),
+            });
+            // 端だけを引っ張っているなら、もう一方の辺は OS が掴んだときの長さのまま渡してくる
+            live.pulled.0 |= live.edges.0 && (now.width - live.grab.width).abs() >= 0.5;
+            live.pulled.1 |= live.edges.1 && (now.height - live.grab.height).abs() >= 0.5;
+            state.live = Some(live);
+            let (horizontal, vertical) = live.pulled;
+            if !horizontal && !vertical {
+                return size;
+            }
+            let extra = state.extra;
+            let area = sizing_area(horizontal, vertical, now, ratio, extra);
+            let (width, height) = round_logical_size(sized_to_aspect(ratio, extra, area, NO_LIMIT));
+            // 続く Resized をドラッグ後の基準に使えるよう、ここで決めた大きさを覚えておく
+            let fixed: PhysicalSize<u32> =
+                LogicalSize::new(width, height).to_physical(window.backingScaleFactor());
+            state.last = fixed;
+            state.reported = fixed;
+            state.area = width * height;
+            NSSize::new((width + border_w).round(), (height + border_h).round())
+        }))
+        .unwrap_or(size)
     }
 
     /// 端・角を引っ張っている最中か（その間の Resized は keep_aspect_on_resize で直さない）。
     /// 取り付けに失敗していたら false（keep_aspect_on_resize に直させる）
     pub fn in_live_resize(window: &tauri::Window) -> bool {
+        if MainThreadMarker::new().is_none() {
+            return false;
+        }
         let Ok(ptr) = window.ns_window() else {
             return false;
         };
+        if ptr.is_null() {
+            return false;
+        }
         let installed = WINDOWS
             .lock()
             .is_ok_and(|w| w.iter().any(|(addr, _)| *addr == ptr as usize));
         if !installed {
             return false;
         }
-        // SAFETY: Resized はメインスレッドで届き、ptr は生きている NSWindow を指す
+        // SAFETY: Resized はメインスレッドで届き、ptr は生きている非 NULL の NSWindow を指す
         unsafe { &*ptr.cast::<NSWindow>() }.inLiveResize()
     }
 
@@ -445,42 +470,49 @@ pub(crate) mod mac_sizing {
     /// ビューアのウィンドウの delegate に、サイズ変更を縦横比に合わせる処理を足す。
     /// メインスレッドで呼ぶ
     pub fn install(window: &WebviewWindow) -> Result<(), String> {
+        let _mtm = MainThreadMarker::new().ok_or("メインスレッド以外から呼ばれました")?;
         let ptr = window
             .ns_window()
             .map_err(|e| format!("NSWindow を取得できません: {e}"))?;
+        if ptr.is_null() {
+            return Err("NSWindow を取得できません".to_string());
+        }
         // SAFETY: Tauri が返すのは生きている NSWindow へのポインタ
         let ns_window = unsafe { Retained::retain(ptr.cast::<NSWindow>()) }
             .ok_or("NSWindow を取得できません")?;
-        let delegate: *mut AnyObject = unsafe { msg_send![&*ns_window, delegate] };
-        if delegate.is_null() {
-            return Err("ウィンドウの delegate がありません".to_string());
-        }
+        let delegate_raw: *mut AnyObject = unsafe { msg_send![&*ns_window, delegate] };
+        let delegate = unsafe { Retained::retain(delegate_raw) }
+            .ok_or("ウィンドウの delegate がありません")?;
 
         type WillResize =
             unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, NSSize) -> NSSize;
         type WillStart = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+        let init_res = INSTALL_METHODS.get_or_init(|| unsafe {
+            let class = objc2::ffi::object_getClass(Retained::as_ptr(&delegate) as *mut AnyObject)
+                as *mut AnyClass;
+            add_method(
+                class,
+                sel!(windowWillStartLiveResize:),
+                std::mem::transmute::<WillStart, Imp>(will_start_live_resize),
+                c"v@:@",
+            )?;
+            add_method(
+                class,
+                sel!(windowWillResize:toSize:),
+                std::mem::transmute::<WillResize, Imp>(will_resize),
+                c"{CGSize=dd}@:@{CGSize=dd}",
+            )?;
+            let _ = APP.set(window.app_handle().clone());
+            Ok(())
+        });
+        if let Err(e) = init_res {
+            return Err(e.clone());
+        }
         unsafe {
-            let class = objc2::ffi::object_getClass(delegate) as *mut AnyClass;
-            // 2 枚目以降のウィンドウは、足し済みのメソッドに気づかせるだけでよい
-            if APP.get().is_none() {
-                add_method(
-                    class,
-                    sel!(windowWillStartLiveResize:),
-                    std::mem::transmute::<WillStart, Imp>(will_start_live_resize),
-                    c"v@:@",
-                )?;
-                add_method(
-                    class,
-                    sel!(windowWillResize:toSize:),
-                    std::mem::transmute::<WillResize, Imp>(will_resize),
-                    c"{CGSize=dd}@:@{CGSize=dd}",
-                )?;
-                let _ = APP.set(window.app_handle().clone());
-            }
             // NSWindow は delegate を設定したときに、delegate が応えるメソッドを調べて覚える。
-            // 設定し直して、足したメソッドに気づかせる
+            // Retained で生かしたまま設定し直して、足したメソッドに気づかせる
             let _: () = msg_send![&*ns_window, setDelegate: std::ptr::null_mut::<AnyObject>()];
-            let _: () = msg_send![&*ns_window, setDelegate: delegate];
+            let _: () = msg_send![&*ns_window, setDelegate: &*delegate];
         }
         // 足し終えてから、ビューアとして呼び分けを始める
         WINDOWS

@@ -34,47 +34,78 @@ const LICENSE_URLS = [
   ["MIT-0", "https://opensource.org/license/mit-0"],
 ];
 
-// 依存の target 指定（cfg 式やターゲットトリプル）が Windows / macOS に
-// かかりうるかを判定する。判断が付かないものは「含める」側に倒す
-const DESKTOP_HINTS = ["windows", "macos", "darwin", "apple", "unix"];
-const FOREIGN_ONLY = [
-  "linux",
-  "android",
-  "wasm",
-  "emscripten",
-  "wasi",
-  "fuchsia",
-  "redox",
-  "netbsd",
-  "freebsd",
-  "openbsd",
-  "dragonfly",
-  "solaris",
-  "illumos",
-  "haiku",
-  "hermit",
-  "ios",
-  "tvos",
-  "watchos",
-  "visionos",
-  "vita",
-  "horizon",
-  "nto",
-  "aix",
-  "espidf",
-  "xous",
-  "teeos",
-  "sgx",
-  "uefi",
-  "psp",
+const TARGET_PROFILES = [
+  {
+    os: "windows",
+    family: new Set(["windows"]),
+    vendor: "pc",
+    env: new Set(["msvc", ""]),
+  },
+  {
+    os: "macos",
+    family: new Set(["unix"]),
+    vendor: "apple",
+    env: new Set([""]),
+  },
 ];
+
+function evalCfgExpr(expr, profile) {
+  const s = expr.trim();
+  const parseList = (inner) => {
+    const parts = [];
+    let depth = 0;
+    let start = 0;
+    let inQuote = false;
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (ch === '"') inQuote = !inQuote;
+      else if (!inQuote) {
+        if (ch === "(") depth++;
+        else if (ch === ")") depth--;
+        else if (ch === "," && depth === 0) {
+          parts.push(inner.slice(start, i).trim());
+          start = i + 1;
+        }
+      }
+    }
+    const tail = inner.slice(start).trim();
+    if (tail) parts.push(tail);
+    return parts;
+  };
+  if (s.startsWith("all(") && s.endsWith(")")) {
+    return parseList(s.slice(4, -1)).every((p) => evalCfgExpr(p, profile));
+  }
+  if (s.startsWith("any(") && s.endsWith(")")) {
+    return parseList(s.slice(4, -1)).some((p) => evalCfgExpr(p, profile));
+  }
+  if (s.startsWith("not(") && s.endsWith(")")) {
+    return !evalCfgExpr(s.slice(4, -1), profile);
+  }
+  const kv = s.match(/^([a-z_]+)\s*=\s*"([^"]*)"$/);
+  if (kv) {
+    const [, key, val] = kv;
+    if (key === "target_os") return profile.os === val;
+    if (key === "target_family") return profile.family.has(val);
+    if (key === "target_vendor") return profile.vendor === val;
+    if (key === "target_env") return profile.env.has(val);
+    // 判定不能なキー（target_arch 等）は取りこぼしを避けて true
+    return true;
+  }
+  if (s === "unix") return profile.family.has("unix");
+  if (s === "windows") return profile.family.has("windows");
+  if (s === "test" || s === "debug_assertions") return false;
+  return true;
+}
 
 function targetApplies(target) {
   if (!target) return true;
-  const t = target.toLowerCase();
-  if (DESKTOP_HINTS.some((h) => t.includes(h))) return true;
-  if (FOREIGN_ONLY.some((h) => t.includes(h))) return false;
-  return true;
+  const trimmed = target.trim();
+  if (trimmed.startsWith("cfg(") && trimmed.endsWith(")")) {
+    const expr = trimmed.slice(4, -1);
+    return TARGET_PROFILES.some((profile) => evalCfgExpr(expr, profile));
+  }
+  const t = trimmed.toLowerCase();
+  return t.includes("windows") || t.includes("darwin") || t.includes("macos");
 }
 
 /** 配布物に入る依存かどうか（通常依存で、対象プラットフォームにかかるもの） */
