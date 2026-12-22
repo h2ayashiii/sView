@@ -53,10 +53,20 @@ describe("shortcut-defs", () => {
       action: "deleteCurrent",
       preventDefault: true,
     });
+    assert.equal(
+      resolveShortcutAction({ key: "Backspace", metaKey: true, repeat: true }, macCtx),
+      null
+    );
     assert.deepEqual(resolveShortcutAction({ key: "Backspace" }, macCtx), {
       action: "stepPrev",
       preventDefault: true,
     });
+    const winCtx = { isMac: false, showingMedia: false, showingBook: false };
+    assert.deepEqual(resolveShortcutAction({ key: "Delete" }, winCtx), {
+      action: "deleteCurrent",
+      preventDefault: true,
+    });
+    assert.equal(resolveShortcutAction({ key: "Delete", repeat: true }, winCtx), null);
   });
 
   it("動画・音楽表示中は再生/シーク/音量に割り当て、ページ送りキーは飲み込む", () => {

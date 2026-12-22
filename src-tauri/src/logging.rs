@@ -108,7 +108,17 @@ pub(crate) fn open_folder(dir: &Path) -> Result<(), String> {
         .arg(dir)
         .spawn()
         // explorer は成功しても非 0 を返すことがあるため、起動できたかだけを見る
-        .map(|_| ())
+        .map(|child| {
+            #[cfg(unix)]
+            {
+                let mut child = child;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            #[cfg(not(unix))]
+            let _ = child;
+        })
         .map_err(|e| format!("フォルダを開けません: {e}"))
 }
 
@@ -150,7 +160,11 @@ pub(crate) fn reveal_in_file_manager(path: String) -> Result<(), String> {
         .arg("-R")
         .arg(&target)
         .spawn()
-        .map(|_| ());
+        .map(|mut child| {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        });
 
     // 対象外の OS（Linux など）は CI でテストをビルドするためだけの分岐
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]

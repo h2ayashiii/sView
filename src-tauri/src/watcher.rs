@@ -6,13 +6,42 @@ use tauri::{Emitter, Manager, State, WebviewWindow};
 use crate::media::{MAX_DEPTH, is_media};
 use crate::state::{FolderWatcher, Watching};
 
-/// `path` が監視中のフォルダ（`roots` のどれか）から数えて何層目か（直下が 1）。
+#[cfg(windows)]
+fn strip_root_ci(path: &Path, root: &Path) -> Option<usize> {
+    let p_str = path.to_string_lossy();
+    let r_str = root.to_string_lossy();
+    let p = p_str.strip_prefix(r"\\?\").unwrap_or(&p_str);
+    let r = r_str.strip_prefix(r"\\?\").unwrap_or(&r_str);
+    let p_path = Path::new(p);
+    let r_path = Path::new(r);
+    let mut pc = p_path.components();
+    for rc in r_path.components() {
+        let next = pc.next()?;
+        if !next
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&rc.as_os_str().to_string_lossy())
+        {
+            return None;
+        }
+    }
+    Some(pc.count())
+}
+
+/// `path` が監視中のフォルダ（`roots` のどれか）から数えて何層目か（直下が 1、ルート自身は 0）。
 /// 数えられないとき（OS が別の表記のパスを返したなど）は直下とみなす
 pub(crate) fn watched_depth(path: &Path, roots: &[PathBuf]) -> usize {
     roots
         .iter()
-        .find_map(|root| path.strip_prefix(root).ok())
-        .map(|rel| rel.components().count())
+        .find_map(|root| {
+            let depth = path
+                .strip_prefix(root)
+                .ok()
+                .map(|rel| rel.components().count());
+            #[cfg(windows)]
+            let depth = depth.or_else(|| strip_root_ci(path, root));
+            depth
+        })
         .unwrap_or(1)
 }
 
@@ -34,7 +63,7 @@ pub(crate) fn is_listing_change(event: &notify::Event, roots: &[PathBuf], depth:
     kind_matches
         && event.paths.iter().any(|p| {
             let level = watched_depth(p, roots);
-            if level > depth {
+            if level == 0 || level > depth {
                 return false;
             }
             if is_media(p) {
@@ -53,7 +82,7 @@ pub(crate) fn is_listing_change(event: &notify::Event, roots: &[PathBuf], depth:
 /// `depth` 層目より深いところの通知は捨てる。
 /// 通知は数が多くなりがちなので、実際の再スキャンはフロントエンド側で
 /// 一定時間まとめてから 1 回だけ行う
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn watch_folder(
     window: WebviewWindow,
     state: State<FolderWatcher>,
@@ -61,27 +90,43 @@ pub(crate) fn watch_folder(
     depth: Option<usize>,
 ) -> Result<(), String> {
     let label = window.label().to_string();
-    let mut watchers = state
-        .0
-        .lock()
-        .map_err(|_| "監視の状態を取得できません".to_string())?;
-    let current = watchers.entry(label.clone()).or_default();
 
     let Some(path) = path else {
-        *current = None;
+        let old = {
+            let mut watchers = state
+                .0
+                .lock()
+                .map_err(|_| "監視の状態を取得できません".to_string())?;
+            watchers.get_mut(&label).and_then(Option::take)
+        };
+        drop(old);
         return Ok(());
     };
     let dir = PathBuf::from(path);
     let depth = depth.unwrap_or(1).clamp(1, MAX_DEPTH);
-    if current
-        .as_ref()
-        .is_some_and(|w| w.path == dir && w.depth == depth)
+
     {
-        return Ok(()); // 同じフォルダを同じ深さで見ているなら張り直さない
+        let watchers = state
+            .0
+            .lock()
+            .map_err(|_| "監視の状態を取得できません".to_string())?;
+        if watchers
+            .get(&label)
+            .and_then(|o| o.as_ref())
+            .is_some_and(|w| w.path == dir && w.depth == depth)
+        {
+            return Ok(()); // 同じフォルダを同じ深さで見ているなら張り直さない
+        }
     }
-    // 先に古い監視を解除してから張り直す（二重に監視しない）
-    *current = None;
+
+    // 監視の作成と古い監視の破棄はロックの外で行い、他ウィンドウや UI をブロックしない
     if !dir.is_dir() {
+        let old = state
+            .0
+            .lock()
+            .ok()
+            .and_then(|mut w| w.get_mut(&label).and_then(Option::take));
+        drop(old);
         return Err(format!("フォルダが見つかりません: {}", dir.display()));
     }
 
@@ -94,11 +139,12 @@ pub(crate) fn watch_folder(
         roots.push(real);
     }
     let handle = window.app_handle().clone();
+    let emit_label = label.clone();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         match res {
             Ok(event) if is_listing_change(&event, &roots, depth) => {
                 // 知らせるのは、このフォルダを開いているウィンドウだけ
-                let _ = handle.emit_to(label.as_str(), "folder-changed", ());
+                let _ = handle.emit_to(emit_label.as_str(), "folder-changed", ());
             }
             // 監視できなくなった場合（フォルダごと消えたなど）は記録だけして続ける。
             // 一覧は R キーで作り直せる
@@ -120,10 +166,17 @@ pub(crate) fn watch_folder(
         "フォルダの監視を開始しました: {} ({depth} 層目まで)",
         dir.display()
     );
-    *current = Some(Watching {
-        path: dir,
-        depth,
-        _watcher: watcher,
-    });
+    let old = {
+        let mut watchers = state
+            .0
+            .lock()
+            .map_err(|_| "監視の状態を取得できません".to_string())?;
+        watchers.entry(label).or_default().replace(Watching {
+            path: dir,
+            depth,
+            _watcher: watcher,
+        })
+    };
+    drop(old);
     Ok(())
 }

@@ -129,7 +129,7 @@ const VIEWER_KEY_MAP = {
   R: { action: "rescan" },
   f: { action: "toggleFullscreen" },
   F: { action: "toggleFullscreen" },
-  Delete: { action: "deleteCurrent", preventDefault: true },
+  Delete: { action: "deleteCurrent", preventDefault: true, ignoreRepeat: true },
   Escape: { action: "escape" },
 };
 
@@ -149,6 +149,7 @@ export function resolveShortcutAction(e, { isMac, showingMedia, showingVideo, sh
   // macOS で「ゴミ箱に入れる」は Command + Delete。この Delete は Backspace として
   // 届くので、修飾キーで弾く前にここで拾う（単体の Backspace は前の画像のまま）
   if (isMac && e.key === "Backspace" && e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.repeat) return null;
     return { action: "deleteCurrent", preventDefault: true };
   }
   if (e.metaKey || e.ctrlKey || e.altKey) return null;

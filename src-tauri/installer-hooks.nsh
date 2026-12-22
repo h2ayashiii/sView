@@ -17,24 +17,35 @@
 !macro NSIS_HOOK_PREINSTALL
   Push $0
   Push $1
+  Push $2
+  Push $3
 
   ; perMachine では SHCTX が HKLM を指すので、HKCU を明示して読む
   ReadRegStr $0 HKCU "${UNINSTKEY}" "UninstallString"
   ReadRegStr $1 HKCU "${MANUPRODUCTKEY}" ""
 
+  StrLen $2 "$LOCALAPPDATA\"
+  StrCpy $3 $1 $2
+
   ${If} $0 != ""
   ${AndIf} $1 != ""
   ${AndIf} $1 != $INSTDIR
+  ${AndIf} $3 == "$LOCALAPPDATA\"
   ${AndIf} ${FileExists} "$1\uninstall.exe"
     DetailPrint "Removing the previous per-user installation..."
     ; _?= を付けるとアンインストーラーが自身を temp にコピーせず同期実行される。
     ; /S はサイレント実行。設定ファイル（%APPDATA%\sview）は消えない。
-    ExecWait '$0 /S _?=$1' $0
-    ; _?= 指定時はアンインストーラーが自分自身を消せないので後始末する
-    Delete "$1\uninstall.exe"
-    RMDir "$1"
+    ; HKCU の UninstallString は未検証のため実行には使わず、パスをクォートして直接実行する。
+    ExecWait '"$1\uninstall.exe" /S _?=$1' $0
+    ${If} $0 == 0
+      ; _?= 指定時はアンインストーラーが自分自身を消せないので後始末する
+      Delete "$1\uninstall.exe"
+      RMDir "$1"
+    ${EndIf}
   ${EndIf}
 
+  Pop $3
+  Pop $2
   Pop $1
   Pop $0
 !macroend

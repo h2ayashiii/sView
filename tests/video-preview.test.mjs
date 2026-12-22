@@ -110,4 +110,36 @@ describe("createVideoPreview", () => {
     assert.equal(called, false);
     assert.deepEqual(out, [null]);
   });
+
+  it("clear() 後に完了した古い通信結果では ObjectURL を作らず破棄する", async () => {
+    let resolveFetch = null;
+    let created = 0;
+    const preview = createVideoPreview({
+      invoke() {
+        return new Promise((resolve) => {
+          resolveFetch = resolve;
+        });
+      },
+      isEnabled: () => true,
+      debounceMs: 5,
+      createObjectURL: () => `blob:stale-${++created}`,
+      revokeObjectURL: () => {},
+    });
+
+    const received = [];
+    preview.request({
+      path: "/tmp/a.mp4",
+      time: 5,
+      duration: 60,
+      onReady: (u) => received.push(u),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(typeof resolveFetch, "function");
+
+    preview.clear();
+    resolveFetch(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]));
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(created, 0);
+    assert.deepEqual(received, [null]);
+  });
 });

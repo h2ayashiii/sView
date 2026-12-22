@@ -46,11 +46,8 @@ fn image_format(kind: Option<imagesize::ImageType>, path: &Path) -> Option<Strin
 }
 
 /// PNG の IHDR から色の深さと色の種類を読む（「8 bit / RGBA」）
-fn png_color<R: BufRead + Seek>(r: &mut R) -> Option<String> {
-    let mut head = [0u8; 26];
-    r.seek(SeekFrom::Start(0)).ok()?;
-    r.read_exact(&mut head).ok()?;
-    if &head[12..16] != b"IHDR" {
+fn png_color(head: &[u8]) -> Option<String> {
+    if head.len() < 26 || &head[12..16] != b"IHDR" {
         return None;
     }
     let color = match head[25] {
@@ -87,18 +84,31 @@ pub(crate) fn image_sections<R: BufRead + Seek>(r: &mut R, path: &Path) -> Vec<I
         section.push("解像度", text);
     }
     if matches!(kind, Some(imagesize::ImageType::Png)) {
-        section.opt("色", png_color(r));
+        section.opt("色", png_color(&head[..read]));
     }
 
     let mut sections = vec![section];
-    // SVG / ICO / BMP / GIF には Exif が入らない
-    let exif = r.seek(SeekFrom::Start(0)).ok().and_then(|_| {
-        exif::Reader::new()
-            .continue_on_error(true)
-            .read_from_container(r)
-            .or_else(|e| e.distill_partial_result(|_| {}))
-            .ok()
-    });
+    // SVG / ICO / BMP / GIF には Exif が入らないため読み取りを省く
+    let is_svg = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    let skip_exif = is_svg
+        || matches!(
+            kind,
+            Some(imagesize::ImageType::Bmp | imagesize::ImageType::Gif | imagesize::ImageType::Ico)
+        );
+    let exif = (!skip_exif)
+        .then(|| {
+            r.seek(SeekFrom::Start(0)).ok().and_then(|_| {
+                exif::Reader::new()
+                    .continue_on_error(true)
+                    .read_from_container(r)
+                    .or_else(|e| e.distill_partial_result(|_| {}))
+                    .ok()
+            })
+        })
+        .flatten();
     let camera = exif.as_ref().map(exif_section);
     if let Some(ref cam) = camera
         && !cam.rows.is_empty()
@@ -192,7 +202,10 @@ pub(crate) fn format_exif_datetime(text: &str, offset: Option<&str>) -> Option<S
     if text.len() < 10 || text.starts_with("0000") {
         return None;
     }
-    let (date, time) = text.split_at(10);
+    let (date, time) = text.split_at_checked(10)?;
+    if !date.is_ascii() {
+        return None;
+    }
     let mut out = format!("{}{}", date.replace(':', "-"), time);
     if let Some(offset) = offset.map(str::trim).filter(|o| !o.is_empty()) {
         out.push_str(&format!(" (UTC{offset})"));
@@ -492,8 +505,8 @@ fn read_png_metadata<R: BufRead + Seek>(r: &mut R) -> Vec<(String, String)> {
             if r.read_exact(&mut data).is_err() {
                 break;
             }
-            // CRC（4 バイト）を飛ばす
-            if r.seek(SeekFrom::Current(4)).is_err() {
+            // CRC（4 バイト）を飛ばす（seek すると BufReader のバッファが破棄される）
+            if r.read_exact(&mut [0u8; 4]).is_err() {
                 break;
             }
             if let Some((keyword, text)) = parse_png_text_chunk(kind, &data) {

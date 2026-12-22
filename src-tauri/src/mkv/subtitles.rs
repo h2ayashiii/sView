@@ -85,7 +85,10 @@ pub(crate) fn decode_subtitle_block(data: Vec<u8>, decoders: &[BlockDecode]) -> 
     decode_block(data, decoders, MAX_SUBTITLE_BLOCK_BYTES)
 }
 
-/// ブロック（フレーム）の符号化を戻す。zlib は展開後 `limit` バイトまでしか読まない
+/// 字幕読み込み全体の展開後バイト数上限（多数の極小 zlib ブロックによる OOM 防止）
+pub(crate) const MAX_TOTAL_SUBTITLE_BYTES: usize = 32 * 1024 * 1024;
+
+/// ブロック（フレーム）の符号化を戻す。上限 `limit` バイトを超えたら None を返す
 pub(crate) fn decode_block(
     mut data: Vec<u8>,
     decoders: &[BlockDecode],
@@ -96,12 +99,21 @@ pub(crate) fn decode_block(
             BlockDecode::Zlib => {
                 let mut out = Vec::new();
                 flate2::read::ZlibDecoder::new(data.as_slice())
-                    .take(limit)
+                    .take(limit.saturating_add(1))
                     .read_to_end(&mut out)
                     .ok()?;
+                if out.len() as u64 > limit {
+                    return None;
+                }
                 out
             }
-            BlockDecode::Strip(prefix) => [prefix.as_slice(), &data].concat(),
+            BlockDecode::Strip(prefix) => {
+                let total = (prefix.len() as u64).checked_add(data.len() as u64)?;
+                if total > limit {
+                    return None;
+                }
+                [prefix.as_slice(), &data].concat()
+            }
         };
     }
     Some(data)
@@ -149,6 +161,70 @@ pub(crate) fn escape_cue_text(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// SRT 用のエスケープ。`<i>` / `<b>` / `<u>` と閉じタグだけを残し、`<font ...>` / `</font>` は外し、
+/// 他の `<` `>` `&` は文字参照にする
+fn escape_srt_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let allowed = [
+            "<i>", "</i>", "<b>", "</b>", "<u>", "</u>", "<I>", "</I>", "<B>", "</B>", "<U>",
+            "</U>",
+        ]
+        .iter()
+        .find(|tag| rest.starts_with(**tag));
+        if let Some(tag) = allowed {
+            out.push_str(&tag.to_ascii_lowercase());
+            i += tag.len();
+            continue;
+        }
+        // WebVTT 非対応の <font ...> / </font> はタグ文字列が画面に出ないよう外す
+        if let Some(end) = strip_font_tag(rest) {
+            i += end;
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty");
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 先頭が `<font ...>` または `</font>` ならそのバイト長を返す（改行や入れ子の `<` は含まない）
+fn strip_font_tag(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if bytes
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"</font>"))
+    {
+        return Some(7);
+    }
+    if bytes.len() >= 6 && bytes[..5].eq_ignore_ascii_case(b"<font") {
+        let next = bytes[5];
+        if next == b'>' {
+            return Some(6);
+        }
+        if next.is_ascii_whitespace() {
+            for (j, &b) in (6..).zip(&bytes[6..]) {
+                if b == b'>' {
+                    return Some(j + 1);
+                }
+                if b == b'<' || b == b'\n' || b == b'\r' {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
 /// ブロックの中身から表示する文字を取り出す（空なら None）
 pub(crate) fn subtitle_text(data: &[u8], format: SubtitleFormat) -> Option<String> {
     let raw = String::from_utf8_lossy(data);
@@ -157,7 +233,7 @@ pub(crate) fn subtitle_text(data: &[u8], format: SubtitleFormat) -> Option<Strin
         // ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         SubtitleFormat::Ass => escape_cue_text(&clean_ass_text(raw.splitn(9, ',').nth(8)?)),
         // SRT の <i> <b> <u> は WebVTT でもそのまま使える。
-        // {\an8} などの ASS 由来の位置指定だけ外す
+        // {\an8} などの ASS 由来の位置指定だけ外し、それ以外の記号はエスケープする
         SubtitleFormat::Srt => {
             let mut s = String::new();
             let mut rest = raw;
@@ -172,7 +248,7 @@ pub(crate) fn subtitle_text(data: &[u8], format: SubtitleFormat) -> Option<Strin
                 }
             }
             s.push_str(rest);
-            s.replace("\r\n", "\n")
+            escape_srt_text(&s.replace("\r\n", "\n"))
         }
     };
     let text = text.trim().to_string();
@@ -257,15 +333,31 @@ pub(crate) fn scan_subtitle_blocks_inner<R: BufRead + Seek>(
     out: &mut Vec<RawSubtitle>,
 ) -> std::io::Result<()> {
     let mut cluster_timestamp: u64 = 0;
-    // BlockGroup の終わりの位置と、その中の Block（BlockDuration を待っている）
+    // BlockGroup 内の状態（BlockDuration が Block より先に来ても、長さ不明 BlockGroup でも拾う）
     let mut group_end: Option<u64> = None;
+    let mut in_block_group = false;
+    let mut group_duration: Option<u64> = None;
     let mut pending: Option<RawSubtitle> = None;
+    let mut total_raw_bytes = 0usize;
+    let flush_group = |pending: &mut Option<RawSubtitle>,
+                       group_duration: &mut Option<u64>,
+                       out: &mut Vec<RawSubtitle>| {
+        if let Some(mut raw) = pending.take() {
+            if let Some(dur) = group_duration.take() {
+                raw.duration = Some(dur);
+            }
+            out.push(raw);
+        } else {
+            *group_duration = None;
+        }
+    };
     loop {
         if let Some(end) = group_end
             && r.stream_position()? >= end
         {
             group_end = None;
-            out.extend(pending.take());
+            in_block_group = false;
+            flush_group(&mut pending, &mut group_duration, out);
         }
         let (Some(id), _) = (match read_ebml_vint(r, true) {
             Ok(v) => v,
@@ -277,36 +369,71 @@ pub(crate) fn scan_subtitle_blocks_inner<R: BufRead + Seek>(
         let (size, _) = read_ebml_vint(r, false)?;
         match id {
             // 中へ入る（長さ不明の Cluster もそのまま続けて読める）
-            MKV_CLUSTER => {}
+            MKV_CLUSTER => {
+                group_end = None;
+                in_block_group = false;
+                flush_group(&mut pending, &mut group_duration, out);
+            }
             MKV_BLOCK_GROUP => {
-                out.extend(pending.take());
+                flush_group(&mut pending, &mut group_duration, out);
+                in_block_group = true;
                 group_end = match size {
-                    Some(size) => Some(r.stream_position()? + size),
+                    Some(size) => r.stream_position()?.checked_add(size),
                     None => None,
                 };
             }
-            MKV_TIMESTAMP => cluster_timestamp = read_ebml_uint(r, size.unwrap_or(0))?,
+            MKV_TIMESTAMP => {
+                flush_group(&mut pending, &mut group_duration, out);
+                in_block_group = false;
+                group_end = None;
+                cluster_timestamp = read_ebml_uint(r, size.unwrap_or(0))?;
+            }
             MKV_BLOCK | MKV_SIMPLE_BLOCK => {
                 let Some(size) = size else { break };
+                if id == MKV_SIMPLE_BLOCK {
+                    flush_group(&mut pending, &mut group_duration, out);
+                    in_block_group = false;
+                    group_end = None;
+                }
+                if size == 0 {
+                    continue;
+                }
                 let (track, track_len) = read_ebml_vint(r, false)?;
+                let Some(after_track) = size.checked_sub(track_len) else {
+                    // 壊れた短いブロックでストリームがずれないようスキップ
+                    break;
+                };
+                if after_track < 3 {
+                    r.seek_relative(after_track as i64)?;
+                    continue;
+                }
                 let mut header = [0u8; 3];
                 r.read_exact(&mut header)?;
-                let body = size.saturating_sub(track_len + 3);
+                let body = after_track - 3;
                 let relative = i16::from_be_bytes([header[0], header[1]]) as i64;
                 // レーシング（1 ブロックに複数フレーム）は字幕では使われないので読まない
                 let laced = header[2] & 0x06 != 0;
                 let wanted = track.is_some_and(|t| tracks.contains(&t));
                 if wanted && !laced && body <= MAX_SUBTITLE_BLOCK_BYTES {
+                    let next_total = total_raw_bytes.saturating_add(body as usize);
+                    if next_total > MAX_TOTAL_SUBTITLE_BYTES {
+                        r.seek_relative(body as i64)?;
+                        break;
+                    }
+                    total_raw_bytes = next_total;
                     let mut data = vec![0u8; body as usize];
                     r.read_exact(&mut data)?;
+                    let base_ts = cluster_timestamp.min(i64::MAX as u64) as i64;
                     let raw = RawSubtitle {
                         track: track.unwrap_or(0),
-                        timestamp: cluster_timestamp as i64 + relative,
+                        timestamp: base_ts.saturating_add(relative),
                         duration: None,
                         data,
                     };
-                    if id == MKV_BLOCK && group_end.is_some() {
-                        out.extend(pending.replace(raw));
+                    if id == MKV_BLOCK && in_block_group {
+                        if let Some(prev) = pending.replace(raw) {
+                            out.push(prev);
+                        }
                     } else {
                         out.push(raw);
                     }
@@ -316,8 +443,11 @@ pub(crate) fn scan_subtitle_blocks_inner<R: BufRead + Seek>(
             }
             MKV_BLOCK_DURATION => {
                 let duration = read_ebml_uint(r, size.unwrap_or(0))?;
-                if let Some(raw) = pending.as_mut() {
-                    raw.duration = Some(duration);
+                if in_block_group {
+                    group_duration = Some(duration);
+                    if let Some(raw) = pending.as_mut() {
+                        raw.duration = Some(duration);
+                    }
                 }
             }
             // ほかの要素（映像・音声の情報、Cues、Tags など）は読み飛ばす
@@ -327,7 +457,7 @@ pub(crate) fn scan_subtitle_blocks_inner<R: BufRead + Seek>(
             },
         }
     }
-    out.extend(pending.take());
+    flush_group(&mut pending, &mut group_duration, out);
     Ok(())
 }
 
@@ -378,6 +508,7 @@ pub(crate) fn read_mkv_subtitles(path: &Path) -> Result<Vec<SubtitleTrack>, Stri
         return Ok(Vec::new());
     }
     let numbers: Vec<u64> = wanted.iter().map(|w| w.number).collect();
+    let mut total_bytes = 0usize;
     for raw in scan_subtitle_blocks(&mut reader, &numbers) {
         let Some(w) = wanted.iter_mut().find(|w| w.number == raw.track) else {
             continue;
@@ -385,6 +516,11 @@ pub(crate) fn read_mkv_subtitles(path: &Path) -> Result<Vec<SubtitleTrack>, Stri
         let Some(data) = decode_subtitle_block(raw.data, &w.decoders) else {
             continue;
         };
+        total_bytes = total_bytes.saturating_add(data.len());
+        if total_bytes > MAX_TOTAL_SUBTITLE_BYTES {
+            log::warn!("字幕データが上限サイズを超えたため残りを省略しました");
+            break;
+        }
         let Some(text) = subtitle_text(&data, w.format) else {
             continue;
         };

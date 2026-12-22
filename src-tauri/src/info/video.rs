@@ -229,6 +229,7 @@ fn push_video_rows(
     codec: &CodecDetail,
     size: (u64, u64),
     display: Option<(u64, u64)>,
+    aspect_override: Option<(u64, u64)>,
     fps: Option<f64>,
     bitrate: Option<f64>,
     primaries: Option<u16>,
@@ -244,7 +245,10 @@ fn push_video_rows(
     {
         s.push("表示サイズ", text);
     }
-    s.opt("縦横比", format_aspect(dw, dh));
+    let (aw, ah) = aspect_override
+        .filter(|a| a.0 > 0 && a.1 > 0)
+        .unwrap_or((dw, dh));
+    s.opt("縦横比", format_aspect(aw, ah));
     s.opt("フレームレート", fps.and_then(format_fps));
     s.opt("ビットレート", bitrate.and_then(format_bitrate));
     s.opt("ビット深度", codec.bit_depth.map(|b| format!("{b} bit")));
@@ -369,6 +373,7 @@ fn mp4_video_section(title: String, trak: &ParsedTrack<'_>) -> InfoSection {
         &codec,
         (width, height),
         Some(display),
+        None,
         fps,
         bitrate,
         colr.and_then(|c| read_u16(c, 4)),
@@ -416,7 +421,11 @@ fn mp4_audio_section(title: String, trak: &ParsedTrack<'_>) -> InfoSection {
             read_u32(body, 24).map_or(0.0, |v| (v >> 16) as f64),
         )
     };
-    let sample_bits = read_u16(body, 18).unwrap_or(0);
+    let sample_bits = if version == 2 {
+        read_u32(body, 48).unwrap_or(0)
+    } else {
+        read_u16(body, 18).unwrap_or(0) as u32
+    };
     // Opus は dOps の値の方が正しい（サンプルエントリの周波数は 48000 固定）
     if kind == b"Opus"
         && let Some(dops) = find_box(children, b"dOps")
@@ -425,7 +434,7 @@ fn mp4_audio_section(title: String, trak: &ParsedTrack<'_>) -> InfoSection {
         channels = dops[1] as u64;
         rate = u32::from_be_bytes([dops[4], dops[5], dops[6], dops[7]]) as f64;
     }
-    if rate <= 0.0 {
+    if !rate.is_finite() || rate <= 0.0 {
         rate = trak.timescale as f64;
     }
     s.push("コーデック", mp4_audio_codec(kind, children));
@@ -587,23 +596,115 @@ fn mp4_sections(path: &Path, file: File) -> Result<Vec<InfoSection>, String> {
     Ok(sections)
 }
 
+/// 指定範囲 [pos, end) にある MP4 ボックスを 1 つずつ読み進める
+fn next_box_range<R: Read + Seek>(r: &mut R, pos: u64, end: u64) -> Option<([u8; 4], u64, u64)> {
+    if pos.checked_add(8)? > end {
+        return None;
+    }
+    r.seek(SeekFrom::Start(pos)).ok()?;
+    let mut head = [0u8; 8];
+    r.read_exact(&mut head).ok()?;
+    let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
+    let kind = [head[4], head[5], head[6], head[7]];
+    let (size, hdr) = if size32 == 1 {
+        if pos.checked_add(16)? > end {
+            return None;
+        }
+        let mut ext = [0u8; 8];
+        r.read_exact(&mut ext).ok()?;
+        (u64::from_be_bytes(ext), 16u64)
+    } else if size32 == 0 {
+        (end - pos, 8u64)
+    } else {
+        (size32, 8u64)
+    };
+    if size < hdr {
+        return None;
+    }
+    let box_end = pos.checked_add(size)?.min(end);
+    Some((kind, pos + hdr, box_end))
+}
+
+/// mdia の範囲から音声トラック (`hdlr == "soun"`) の `stsd` 本体を読む
+fn read_soun_stsd<R: Read + Seek>(r: &mut R, start: u64, end: u64) -> Option<Vec<u8>> {
+    const MAX_STSD_BYTES: u64 = 1024 * 1024;
+    let mut is_soun = false;
+    let mut minf_range = None;
+    let mut pos = start;
+    while let Some((kind, body, box_end)) = next_box_range(r, pos, end) {
+        if &kind == b"hdlr" && box_end.saturating_sub(body) >= 12 {
+            r.seek(SeekFrom::Start(body + 8)).ok()?;
+            let mut hdlr = [0u8; 4];
+            r.read_exact(&mut hdlr).ok()?;
+            is_soun = &hdlr == b"soun";
+        } else if &kind == b"minf" {
+            minf_range = Some((body, box_end));
+        }
+        pos = box_end;
+    }
+    if !is_soun {
+        return None;
+    }
+    let (minf_s, minf_e) = minf_range?;
+    let mut p = minf_s;
+    while let Some((kind, body, box_end)) = next_box_range(r, p, minf_e) {
+        if &kind == b"stbl" {
+            let mut q = body;
+            while let Some((sk, sb, se)) = next_box_range(r, q, box_end) {
+                if &sk == b"stsd" {
+                    let len = se.saturating_sub(sb);
+                    if len == 0 || len > MAX_STSD_BYTES {
+                        return None;
+                    }
+                    r.seek(SeekFrom::Start(sb)).ok()?;
+                    let mut buf = vec![0u8; len as usize];
+                    r.read_exact(&mut buf).ok()?;
+                    return Some(buf);
+                }
+                q = se;
+            }
+            return None;
+        }
+        p = box_end;
+    }
+    None
+}
+
 /// M4A などの MP4 の音楽ファイルの、最初の音声トラックのコーデック名（「AAC LC」「ALAC」）
+/// サンプルテーブル（stsz/stco 等）をメモリに読み込まず、`stsd` だけを直接読み取る
 pub(crate) fn mp4_first_audio_codec(path: &Path) -> Option<String> {
-    let moov = read_mp4_moov(File::open(path).ok()?).ok()?.moov;
-    let (timescale, _) = parse_mvhd(&moov)?;
-    SliceBoxes::new(&moov)
-        .filter(|(k, _)| k == b"trak")
-        .filter_map(|(_, body)| parse_trak(body, timescale))
-        .filter(|t| &t.handler == b"soun")
-        .find_map(|t| {
-            let (kind, body) = t.stsd_entry.as_ref()?;
-            let header_len = match read_u16(body, 8)? {
-                1 => 44,
-                2 => 64,
-                _ => 28,
-            };
-            Some(mp4_audio_codec(kind, body.get(header_len..)?))
-        })
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let mut top = 0u64;
+    while let Some((kind, moov_s, moov_e)) = next_box_range(&mut f, top, file_len) {
+        if &kind == b"moov" {
+            let mut p = moov_s;
+            while let Some((tk, ts, te)) = next_box_range(&mut f, p, moov_e) {
+                if &tk == b"trak" {
+                    let mut q = ts;
+                    while let Some((mk, ms, me)) = next_box_range(&mut f, q, te) {
+                        if &mk == b"mdia"
+                            && let Some(stsd) = read_soun_stsd(&mut f, ms, me)
+                        {
+                            let entry_bytes = stsd.get(8..)?;
+                            let (ekind, body) = SliceBoxes::new(entry_bytes).next()?;
+                            let header_len = match read_u16(body, 8)? {
+                                1 => 44,
+                                2 => 64,
+                                _ => 28,
+                            };
+                            return Some(mp4_audio_codec(&ekind, body.get(header_len..)?));
+                        }
+                        q = me;
+                    }
+                }
+                p = te;
+            }
+            return None;
+        }
+        top = moov_e;
+    }
+    None
 }
 
 // ---- Matroska / WebM ----
@@ -750,17 +851,22 @@ fn mkv_sections(file: File) -> Result<Vec<InfoSection>, String> {
         let codec = mkv_codec_name(t.codec_id(), t.codec_private());
         let v = t.video();
         let size = v.map_or((0, 0), |v| (v.pixel_width().get(), v.pixel_height().get()));
-        // DisplayUnit が画素（既定）か縦横比のときだけ、表示サイズとして使える
-        let display = v.and_then(|v| {
-            use matroska_demuxer::DisplayUnit;
-            if !matches!(
-                v.display_unit(),
-                None | Some(DisplayUnit::Pixels | DisplayUnit::DisplayAspectRatio)
-            ) {
-                return None;
+        // DisplayUnit が画素（既定）なら表示サイズ、縦横比なら縦横比のみに使う
+        let (display, aspect_override) = match v {
+            Some(v) => {
+                use matroska_demuxer::DisplayUnit;
+                let pair = v
+                    .display_width()
+                    .zip(v.display_height())
+                    .map(|(w, h)| (w.get(), h.get()));
+                match v.display_unit() {
+                    None | Some(DisplayUnit::Pixels) => (pair, None),
+                    Some(DisplayUnit::DisplayAspectRatio) => (None, pair),
+                    _ => (None, None),
+                }
             }
-            Some((v.display_width()?.get(), v.display_height()?.get()))
-        });
+            None => (None, None),
+        };
         let colour = v.and_then(|v| v.colour());
         let mut codec = codec;
         if codec.bit_depth.is_none() {
@@ -774,6 +880,7 @@ fn mkv_sections(file: File) -> Result<Vec<InfoSection>, String> {
             &codec,
             size,
             display,
+            aspect_override,
             t.default_duration().map(|d| 1e9 / d.get() as f64),
             None,
             colour

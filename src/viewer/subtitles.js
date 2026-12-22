@@ -71,7 +71,16 @@ export function createSubtitleController({ video, invoke, isCurrentToken }) {
       if (subtitleIndex === n) applyCues(cues);
     } catch (e) {
       console.warn("字幕を抽出できませんでした", e);
-      if (req === selectToken && subtitleIndex === n) subtitleIndex = -1;
+      if (req === selectToken && subtitleIndex === n) {
+        subtitleIndex = -1;
+        if (subtitleTextTrack) {
+          subtitleTextTrack.mode = "hidden";
+          for (const cue of Array.from(subtitleTextTrack.cues ?? [])) {
+            subtitleTextTrack.removeCue(cue);
+          }
+          subtitleTextTrack.mode = "disabled";
+        }
+      }
     } finally {
       if (req === selectToken) subtitleLoading = false;
     }

@@ -18,9 +18,9 @@ export function syncRangeFill(input) {
 // anchor（シークバー / 音量つまみ / 画像の位置のスライダー）のすぐ上、横は clientX に合わせる
 // （吹き出しを入れているカードからははみ出さない）。
 // スタイル書き込み前にすべてのレイアウト値を読み取り、途中の強制リフローを避ける
-export function positionBarTip(tip, clientX, anchor) {
+export function positionBarTip(tip, clientX, anchor, measuredAnchorRect = null) {
   const card = tip.parentElement.getBoundingClientRect();
-  const anchorRect = anchor.getBoundingClientRect();
+  const anchorRect = measuredAnchorRect ?? anchor.getBoundingClientRect();
   const half = tip.offsetWidth / 2;
   const height = tip.offsetHeight;
   const x = Math.min(card.width - half, Math.max(half, clientX - card.left));

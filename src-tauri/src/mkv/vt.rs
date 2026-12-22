@@ -431,67 +431,77 @@ unsafe extern "C" fn encode_output_callback(
         return;
     }
     let state = unsafe { &*(output_callback_ref_con as *const Mutex<CallbackState>) };
-    let Ok(mut guard) = state.lock() else {
-        return;
-    };
-    if status != 0 {
-        if guard.error.is_none() {
-            guard.error = Some(format!(
-                "VideoToolbox のエンコードに失敗しました (OSStatus {status})"
-            ));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(mut guard) = state.lock() else {
+            return;
+        };
+        if status != 0 {
+            if guard.error.is_none() {
+                guard.error = Some(format!(
+                    "VideoToolbox のエンコードに失敗しました (OSStatus {status})"
+                ));
+            }
+            return;
         }
-        return;
-    }
-    if info_flags & K_VT_ENCODE_INFO_FRAME_DROPPED != 0 || sample_buffer.is_null() {
-        if guard.frames.is_empty() {
-            guard.dropped_keyframe = true;
+        if info_flags & K_VT_ENCODE_INFO_FRAME_DROPPED != 0 || sample_buffer.is_null() {
+            if guard.frames.is_empty() {
+                guard.dropped_keyframe = true;
+            }
+            return;
         }
-        return;
-    }
-    if guard.avcc.is_none() {
-        let desc = unsafe { CMSampleBufferGetFormatDescription(sample_buffer) };
-        if let Some(avcc) = unsafe { extract_avcc(desc) } {
-            guard.avcc = Some(avcc);
-        }
-    }
-    let block = unsafe { CMSampleBufferGetDataBuffer(sample_buffer) };
-    if block.is_null() {
-        return;
-    }
-    let len = unsafe { CMBlockBufferGetDataLength(block) };
-    if len == 0 {
-        return;
-    }
-    let mut data = vec![0u8; len];
-    let copy_status =
-        unsafe { CMBlockBufferCopyDataBytes(block, 0, len, data.as_mut_ptr().cast::<c_void>()) };
-    if copy_status != 0 {
-        if guard.error.is_none() {
-            guard.error = Some(format!(
-                "エンコード済みデータの取り出しに失敗しました (OSStatus {copy_status})"
-            ));
-        }
-        return;
-    }
-    // キーフレーム判定（NotSync アタッチメントが無いか false ならキーフレーム）
-    let mut keyframe = true;
-    let attachments = unsafe { CMSampleBufferGetSampleAttachmentsArray(sample_buffer, 0) };
-    if !attachments.is_null() && unsafe { CFArrayGetCount(attachments) } > 0 {
-        let dict = unsafe { CFArrayGetValueAtIndex(attachments, 0) };
-        if !dict.is_null() {
-            let not_sync = unsafe { CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync) };
-            if !not_sync.is_null() && not_sync == unsafe { kCFBooleanTrue } {
-                keyframe = false;
+        if guard.avcc.is_none() {
+            let desc = unsafe { CMSampleBufferGetFormatDescription(sample_buffer) };
+            if let Some(avcc) = unsafe { extract_avcc(desc) } {
+                guard.avcc = Some(avcc);
             }
         }
+        let block = unsafe { CMSampleBufferGetDataBuffer(sample_buffer) };
+        if block.is_null() {
+            return;
+        }
+        let len = unsafe { CMBlockBufferGetDataLength(block) };
+        if len == 0 {
+            return;
+        }
+        let mut data = vec![0u8; len];
+        let copy_status = unsafe {
+            CMBlockBufferCopyDataBytes(block, 0, len, data.as_mut_ptr().cast::<c_void>())
+        };
+        if copy_status != 0 {
+            if guard.error.is_none() {
+                guard.error = Some(format!(
+                    "エンコード済みデータの取り出しに失敗しました (OSStatus {copy_status})"
+                ));
+            }
+            return;
+        }
+        // キーフレーム判定（NotSync アタッチメントが無いか false ならキーフレーム）
+        let mut keyframe = true;
+        let attachments = unsafe { CMSampleBufferGetSampleAttachmentsArray(sample_buffer, 0) };
+        if !attachments.is_null() && unsafe { CFArrayGetCount(attachments) } > 0 {
+            let dict = unsafe { CFArrayGetValueAtIndex(attachments, 0) };
+            if !dict.is_null() {
+                let not_sync =
+                    unsafe { CFDictionaryGetValue(dict, kCMSampleAttachmentKey_NotSync) };
+                if !not_sync.is_null() && not_sync == unsafe { kCFBooleanTrue } {
+                    keyframe = false;
+                }
+            }
+        }
+        // 元の 90 kHz PTS は sourceFrameRefCon に載せてあるため、丸め誤差なく取り戻せる
+        let pts = source_frame_ref_con as isize as i64;
+        guard.frames.push(EncodedFrame {
+            data,
+            pts,
+            keyframe,
+        });
+    }));
+    if res.is_err()
+        && let Ok(mut guard) = state.lock()
+        && guard.error.is_none()
+    {
+        guard.error = Some("VideoToolbox のエンコード中に内部エラーが発生しました".to_string());
     }
-    // 元の 90 kHz PTS は sourceFrameRefCon に載せてあるため、丸め誤差なく取り戻せる
-    let pts = source_frame_ref_con as isize as i64;
-    guard.frames.push(EncodedFrame {
-        data,
-        pts,
-        keyframe,
-    });
 }
 
 /// CICP 値を VideoToolbox / CoreVideo の色空間定数に変換する（SDR H.264 向け）
@@ -782,8 +792,13 @@ impl VideoEncoder for VtH264Encoder {
             if y_ptr.is_null() || uv_ptr.is_null() {
                 return Err("ピクセルバッファのプレーンを取得できません".into());
             }
+            let w = self.width as usize;
             let h = self.height as usize;
             let uv_h = h.div_ceil(2);
+            let min_uv_stride = w.div_ceil(2).saturating_mul(2);
+            if y_stride < w || uv_stride < min_uv_stride {
+                return Err("ピクセルバッファのストライドが不正です".into());
+            }
             let y_len = y_stride
                 .checked_mul(h)
                 .ok_or_else(|| "ピクセルバッファのサイズが不正です".to_string())?;
@@ -792,15 +807,7 @@ impl VideoEncoder for VtH264Encoder {
                 .ok_or_else(|| "ピクセルバッファのサイズが不正です".to_string())?;
             let dst_y = unsafe { std::slice::from_raw_parts_mut(y_ptr, y_len) };
             let dst_uv = unsafe { std::slice::from_raw_parts_mut(uv_ptr, uv_len) };
-            copy_frame_to_nv12(
-                frame,
-                self.width as usize,
-                h,
-                dst_y,
-                y_stride,
-                dst_uv,
-                uv_stride,
-            );
+            copy_frame_to_nv12(frame, w, h, dst_y, y_stride, dst_uv, uv_stride);
         }
 
         if let Some(c) = frame.color.or(self.color) {
@@ -889,17 +896,20 @@ impl VideoEncoder for VtH264Encoder {
 
     fn flush(&mut self) -> Result<Vec<EncodedFrame>, String> {
         let status = unsafe { VTCompressionSessionCompleteFrames(self.session, CMTime::invalid()) };
-        if status != 0 {
-            return Err(format!(
-                "VideoToolbox のエンコード完了待ちに失敗しました (OSStatus {status})"
-            ));
-        }
         let state = unsafe { &*self.callback_state };
         let mut guard = state
             .lock()
             .map_err(|_| "VideoToolbox の状態を取得できません".to_string())?;
         guard.dropped_keyframe = false;
+        if status != 0 {
+            guard.frames.clear();
+            guard.error = None;
+            return Err(format!(
+                "VideoToolbox のエンコード完了待ちに失敗しました (OSStatus {status})"
+            ));
+        }
         if let Some(err) = guard.error.take() {
+            guard.frames.clear();
             return Err(err);
         }
         Ok(std::mem::take(&mut guard.frames))

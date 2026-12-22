@@ -1,4 +1,4 @@
-import { normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
+import { mergeSettingsEvent, normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
 import { SHORTCUT_SECTIONS } from "./shortcut-defs.js";
 import { applyTheme } from "./theme.js";
 
@@ -77,10 +77,40 @@ function applyShortcutsTheme(settings) {
   applyTheme({ ...settings, backgroundOpacity: 100 });
 }
 
-listen("settings-changed", (event) => applyShortcutsTheme(normalizeSettings(event.payload)));
+let settings = { ...SETTINGS_DEFAULTS };
+let settingsLoaded = false;
+/** @type {Record<string, any>} */
+let startupDeltas = {};
+
+listen("settings-changed", (event) => {
+  const next = mergeSettingsEvent(settings, event.payload);
+  if (!next) return;
+  if (!settingsLoaded) {
+    const payload = /** @type {Record<string, any>} */ (event.payload);
+    const changes =
+      payload &&
+      typeof payload === "object" &&
+      payload.changes &&
+      typeof payload.changes === "object"
+        ? payload.changes
+        : payload;
+    Object.assign(startupDeltas, changes);
+  }
+  settings = next;
+  applyShortcutsTheme(settings);
+});
 
 build();
-applyShortcutsTheme(SETTINGS_DEFAULTS);
+applyShortcutsTheme(settings);
 invoke("load_settings")
-  .then((saved) => applyShortcutsTheme(normalizeSettings(saved)))
-  .catch(() => {});
+  .then((saved) => {
+    settingsLoaded = true;
+    const base = saved && typeof saved === "object" ? saved : {};
+    settings = normalizeSettings({ ...base, ...startupDeltas });
+    startupDeltas = {};
+    applyShortcutsTheme(settings);
+  })
+  .catch(() => {
+    settingsLoaded = true;
+    startupDeltas = {};
+  });

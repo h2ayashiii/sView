@@ -51,7 +51,7 @@ export function createWheelController({ getSensitivity, changeVolumeBy, volumeSt
       act();
       return;
     }
-    const threshold = 150 - getSensitivity() * 10;
+    const threshold = Math.max(10, 150 - getSensitivity() * 10);
     wheelAccum += deltaY;
     while (Math.abs(wheelAccum) >= threshold) {
       act();
@@ -61,7 +61,7 @@ export function createWheelController({ getSensitivity, changeVolumeBy, volumeSt
 
   // 音量（右ボタンを押したまま / Ctrl + ホイール）。上に回すと大きくなる
   function wheelVolume(deltaY) {
-    const threshold = 220 - getSensitivity() * 18;
+    const threshold = Math.max(10, 220 - getSensitivity() * 18);
     if (Math.sign(deltaY) !== Math.sign(wheelAccum)) wheelAccum = 0;
     wheelAccum += deltaY;
     while (Math.abs(wheelAccum) >= threshold) {

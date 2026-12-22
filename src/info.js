@@ -4,7 +4,7 @@ import {
   isLongInfoValue,
   shouldCloseInfoOnKey,
 } from "./info-format.js";
-import { normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
+import { mergeSettingsEvent, normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
 import { applyTheme } from "./theme.js";
 
 // ファイルの情報ウィンドウ。ビューアが表示中のファイルの情報（Rust の media_info）を出す。
@@ -72,12 +72,14 @@ let shown = null;
 let renderedLongItems = [];
 
 function updateLongItemToggles() {
-  for (const item of renderedLongItems) {
-    if (item.value.classList.contains("expanded")) {
-      item.toggle.hidden = false;
-      continue;
-    }
-    item.toggle.hidden = item.value.scrollHeight <= item.value.clientHeight + 2;
+  const states = renderedLongItems.map((item) => ({
+    toggle: item.toggle,
+    show:
+      item.value.classList.contains("expanded") ||
+      item.value.scrollHeight > item.value.clientHeight + 2,
+  }));
+  for (const { toggle, show } of states) {
+    toggle.hidden = !show;
   }
 }
 
@@ -250,10 +252,11 @@ infoWindow
 invoke("get_info_target")
   .then((target) => {
     // 先にイベントで受け取っていれば読み直さない
-    const key = target ? JSON.stringify([target.path, target.entry ?? null]) : null;
-    if (token === 0 || key !== currentKey) load(target);
+    if (token === 0) load(target);
   })
-  .catch(() => message("ファイルを表示していません"));
+  .catch(() => {
+    if (token === 0) message("ファイルを表示していません");
+  });
 
 // すべての情報をテキストでコピーする
 copyButton.addEventListener("click", () => {
@@ -267,9 +270,39 @@ function applyInfoTheme(settings) {
   applyTheme({ ...settings, backgroundOpacity: 100 });
 }
 
-listen("settings-changed", (event) => applyInfoTheme(normalizeSettings(event.payload)));
+let settings = { ...SETTINGS_DEFAULTS };
+let settingsLoaded = false;
+/** @type {Record<string, any>} */
+let startupDeltas = {};
 
-applyInfoTheme(SETTINGS_DEFAULTS);
+listen("settings-changed", (event) => {
+  const next = mergeSettingsEvent(settings, event.payload);
+  if (!next) return;
+  if (!settingsLoaded) {
+    const payload = /** @type {Record<string, any>} */ (event.payload);
+    const changes =
+      payload &&
+      typeof payload === "object" &&
+      payload.changes &&
+      typeof payload.changes === "object"
+        ? payload.changes
+        : payload;
+    Object.assign(startupDeltas, changes);
+  }
+  settings = next;
+  applyInfoTheme(settings);
+});
+
+applyInfoTheme(settings);
 invoke("load_settings")
-  .then((saved) => applyInfoTheme(normalizeSettings(saved)))
-  .catch(() => {});
+  .then((saved) => {
+    settingsLoaded = true;
+    const base = saved && typeof saved === "object" ? saved : {};
+    settings = normalizeSettings({ ...base, ...startupDeltas });
+    startupDeltas = {};
+    applyInfoTheme(settings);
+  })
+  .catch(() => {
+    settingsLoaded = true;
+    startupDeltas = {};
+  });

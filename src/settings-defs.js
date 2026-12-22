@@ -338,6 +338,16 @@ const LEGACY_VALUES = {
   windowSizeMode: { fixed: "free", flexible: "image" },
 };
 
+const RANGE_BOUNDS = Object.fromEntries(
+  SETTINGS_SECTIONS.flatMap((s) =>
+    s.items
+      .filter((i) => i.type === "range" && typeof i.min === "number" && typeof i.max === "number")
+      .map((i) => [i.key, [i.min, i.max]])
+  )
+);
+RANGE_BOUNDS.videoVolume = [0, 100];
+RANGE_BOUNDS.audioVolume = [0, 100];
+
 // 保存値に既定値を補い、欠けたキーのない設定オブジェクトを作る
 /**
  * @param {unknown} raw
@@ -360,5 +370,31 @@ export function normalizeSettings(raw) {
     // 継承したプロパティ（"constructor" など）を拾わないよう自前の値だけ見る
     if (Object.prototype.hasOwnProperty.call(table, value)) settings[key] = table[value];
   }
+  for (const [key, [min, max]] of Object.entries(RANGE_BOUNDS)) {
+    const num = Number(settings[key]);
+    settings[key] = Number.isFinite(num)
+      ? Math.min(max, Math.max(min, num))
+      : SETTINGS_DEFAULTS[key];
+  }
   return settings;
+}
+
+/**
+ * settings-changed イベントのペイロードを現在の設定にマージする。
+ * 新形式 `{ source, changes }` と旧形式（設定オブジェクト全体）の両方を受け入れる。
+ * 送信元が自分自身のウィンドウであれば null を返す。
+ *
+ * @param {import("./types.d.ts").Settings} current
+ * @param {unknown} payload
+ * @param {string | null} [ownLabel]
+ * @returns {import("./types.d.ts").Settings | null}
+ */
+export function mergeSettingsEvent(current, payload, ownLabel = null) {
+  if (!payload || typeof payload !== "object") return null;
+  const obj = /** @type {Record<string, any>} */ (payload);
+  if ("changes" in obj && obj.changes && typeof obj.changes === "object") {
+    if (ownLabel && obj.source === ownLabel) return null;
+    return normalizeSettings({ ...current, ...obj.changes });
+  }
+  return normalizeSettings({ ...current, ...obj });
 }

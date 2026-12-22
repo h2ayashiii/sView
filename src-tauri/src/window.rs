@@ -55,7 +55,10 @@ pub(crate) struct WindowState {
 impl WindowState {
     /// 大きさを持っているか（枠として使えるか）
     pub(crate) fn has_size(&self) -> bool {
-        matches!((self.width, self.height), (Some(w), Some(h)) if w >= 1.0 && h >= 1.0)
+        matches!(
+            (self.width, self.height),
+            (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0
+        )
     }
 
     /// 大きさ・位置（と広さ）だけを取り出す（種類ごとの分は含めない）
@@ -69,8 +72,13 @@ impl WindowState {
     /// 縦横比を合わせるときに保つ広さ。覚えていなければ大きさから求める
     pub(crate) fn fit_area(&self) -> f64 {
         match (self.area, self.width, self.height) {
-            (Some(area), _, _) if area > 0.0 => area,
-            (_, Some(width), Some(height)) => width * height,
+            (Some(area), _, _) if area.is_finite() && area > 0.0 => area,
+            (_, Some(width), Some(height))
+                if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 =>
+            {
+                let a = width * height;
+                if a.is_finite() { a } else { 0.0 }
+            }
             _ => 0.0,
         }
     }
@@ -80,8 +88,11 @@ impl WindowState {
         match slot {
             WindowSlot::Free => copy_geometry(self, geometry),
             WindowSlot::Kind(kind) => {
-                self.kinds
-                    .insert(kind_key(kind).to_string(), geometry.geometry_only());
+                let entry = self.kinds.entry(kind_key(kind).to_string()).or_default();
+                copy_geometry(entry, geometry);
+                if geometry.area.is_some() {
+                    entry.area = geometry.area;
+                }
             }
         }
     }
@@ -340,26 +351,35 @@ pub(crate) fn set_desktop_position(window: &tauri::Window, (x, y): (f64, f64)) {
 /// 前回使っていた外部ディスプレイが外れている場合は None（画面外へ開くのを防ぐ）
 pub(crate) fn work_area_at(window: &tauri::Window, x: f64, y: f64) -> Option<(Area, f64)> {
     let monitors = window.available_monitors().ok()?;
-    monitors
+    let mapped: Vec<(Area, f64, Area)> = monitors
         .iter()
-        .map(|m| (desktop_area(monitor_bounds(m), m.scale_factor()), m))
-        .find(|(bounds, _)| {
-            // 端にぴったり寄せた場合を落とさないよう少しだけ余裕を見る
-            const SLACK: f64 = 8.0;
-            let slack_bounds = Area {
-                x: bounds.x - SLACK,
-                y: bounds.y - SLACK,
-                width: bounds.width + SLACK,
-                height: bounds.height + SLACK,
-            };
-            slack_bounds.contains(x, y)
-        })
-        .map(|(_, m)| {
+        .map(|m| {
+            let scale = m.scale_factor();
             (
-                desktop_area(monitor_work_area(m), m.scale_factor()),
-                m.scale_factor(),
+                desktop_area(monitor_bounds(m), scale),
+                scale,
+                desktop_area(monitor_work_area(m), scale),
             )
         })
+        .collect();
+    // まず実領域に厳密に含まれるモニタを優先し、無ければ DPI に応じた余白付きで探す
+    // （右モニタの左端に寄せたウィンドウが左隣モニタへ誤判定されるのを防ぐ）
+    let found = mapped
+        .iter()
+        .find(|(bounds, _, _)| bounds.contains(x, y))
+        .or_else(|| {
+            mapped.iter().find(|(bounds, scale, _)| {
+                let slack = 8.0 * desktop_ratio(*scale, PHYSICAL_DESKTOP);
+                let slack_bounds = Area {
+                    x: bounds.x - slack,
+                    y: bounds.y - slack,
+                    width: bounds.width + slack,
+                    height: bounds.height + slack,
+                };
+                slack_bounds.contains(x, y)
+            })
+        })?;
+    Some((found.2, found.1))
 }
 
 /// 外枠と中身の大きさの差（物理ピクセル）。
@@ -793,16 +813,42 @@ pub(crate) fn sized_to_aspect(
     area: f64,
     limit: (f64, f64),
 ) -> (f64, f64) {
-    let aspect = if aspect > 0.0 { aspect } else { 1.0 };
-    let (ex, ey) = (extra.0.max(0.0), extra.1.max(0.0));
-    let area = area.max(MIN_WINDOW_SIZE.0 * MIN_WINDOW_SIZE.1);
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect
+    } else {
+        1.0
+    };
+    let ex = if extra.0.is_finite() {
+        extra.0.max(0.0)
+    } else {
+        0.0
+    };
+    let ey = if extra.1.is_finite() {
+        extra.1.max(0.0)
+    } else {
+        0.0
+    };
+    let min_area = MIN_WINDOW_SIZE.0 * MIN_WINDOW_SIZE.1;
+    let area = if area.is_finite() {
+        area.max(min_area)
+    } else {
+        min_area
+    };
 
     // 余白を除いた部分の横を cw として (cw + ex) * (cw / aspect + ey) = area を解く
     // （余白が 0 なら cw = √(area × aspect)）
     let a = 1.0 / aspect;
     let b = ey + ex / aspect;
     let c = ex * ey - area;
-    let mut cw = ((b * b - 4.0 * a * c).max(0.0).sqrt() - b) / (2.0 * a);
+    let disc = (b * b - 4.0 * a * c).max(0.0).sqrt();
+    let mut cw = if a.is_finite() && a > 0.0 && disc.is_finite() && b.is_finite() {
+        (disc - b) / (2.0 * a)
+    } else {
+        (area * aspect).sqrt()
+    };
+    if !cw.is_finite() {
+        cw = MIN_WINDOW_SIZE.0;
+    }
 
     // 画面に収める（縮める）
     cw = cw.min(limit.0 - ex).min((limit.1 - ey) * aspect);
@@ -811,7 +857,11 @@ pub(crate) fn sized_to_aspect(
         .max(MIN_WINDOW_SIZE.0 - ex)
         .max((MIN_WINDOW_SIZE.1 - ey) * aspect)
         .max(1.0);
-    (cw + ex, cw / aspect + ey)
+    let ch = cw / aspect;
+    if !cw.is_finite() || !ch.is_finite() {
+        return MIN_WINDOW_SIZE;
+    }
+    (cw + ex, ch + ey)
 }
 
 /// 縦横比に合わせた論理サイズを整数ポイントへ丸める（最小サイズは下回らない）。
@@ -823,6 +873,17 @@ pub(crate) fn round_logical_size((width, height): (f64, f64)) -> (f64, f64) {
     (
         width.round().max(MIN_WINDOW_SIZE.0),
         height.round().max(MIN_WINDOW_SIZE.1),
+    )
+}
+
+fn sanitize_extra(extra_width: Option<f64>, extra_height: Option<f64>) -> (f64, f64) {
+    (
+        extra_width
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0),
+        extra_height
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0),
     )
 }
 
@@ -844,17 +905,27 @@ pub(crate) fn set_aspect_lock(
     extra_height: Option<f64>,
 ) {
     let pending = kinds.with(window.label(), |k| k.pending()).unwrap_or(false);
+    let valid_ratio = ratio.filter(|r| r.is_finite() && *r > 0.0 && !pending);
+    // OS への問い合わせはロック外で行い、メインスレッドとの ABBA デッドロックを防ぐ
+    let size_and_scale = if valid_ratio.is_some() {
+        match (window.inner_size(), window.scale_factor()) {
+            (Ok(size), Ok(scale)) => Some((size, scale)),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let Ok(mut map) = lock.0.lock() else {
         return;
     };
     let state = map.entry(window.label().to_string()).or_default();
-    let Some(ratio) = ratio.filter(|r| *r > 0.0 && !pending) else {
+    let Some(ratio) = valid_ratio else {
         state.unlock();
         return;
     };
     state.ratio = Some(ratio);
-    state.extra = (extra_width.unwrap_or(0.0), extra_height.unwrap_or(0.0));
-    if let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
+    state.extra = sanitize_extra(extra_width, extra_height);
+    if let Some((size, scale)) = size_and_scale {
         // 引っ張られた辺を判断する基準。ここから動いた分を見る
         // （ドラッグが終わったあとも呼ばれ、基準を実際の大きさに戻す）
         state.last = size;
@@ -863,7 +934,10 @@ pub(crate) fn set_aspect_lock(
         // 丸め込みのぶんだけ縦長の画像のたびに少しずつ縮んでしまう）
         if state.area <= 0.0 {
             let inner = size.to_logical::<f64>(scale);
-            state.area = inner.width * inner.height;
+            let a = inner.width * inner.height;
+            if a.is_finite() && a > 0.0 {
+                state.area = a;
+            }
         }
     }
 }
@@ -877,7 +951,12 @@ pub(crate) fn dragged_area(
     ratio: f64,
     extra: (f64, f64),
 ) -> f64 {
-    let (ex, ey) = extra;
+    let ratio = if ratio.is_finite() && ratio > 0.0 {
+        ratio
+    } else {
+        1.0
+    };
+    let (ex, ey) = sanitize_extra(Some(extra.0), Some(extra.1));
     let dw = (now.width - before.width).abs() / before.width.max(1.0);
     let dh = (now.height - before.height).abs() / before.height.max(1.0);
     if dw >= dh {
@@ -900,7 +979,12 @@ pub(crate) fn sizing_area(
     ratio: f64,
     extra: (f64, f64),
 ) -> f64 {
-    let (ex, ey) = extra;
+    let ratio = if ratio.is_finite() && ratio > 0.0 {
+        ratio
+    } else {
+        1.0
+    };
+    let (ex, ey) = sanitize_extra(Some(extra.0), Some(extra.1));
     let by_width = now.width * ((now.width - ex).max(0.0) / ratio + ey);
     let by_height = now.height * ((now.height - ey).max(0.0) * ratio + ex);
     match (horizontal, vertical) {
@@ -920,8 +1004,10 @@ pub(crate) fn start_window_drag(window: WebviewWindow) -> Result<(), String> {
         let target = window.clone();
         window
             .run_on_main_thread(move || {
-                if let Ok(ptr) = target.ns_window() {
-                    // SAFETY: メインスレッドで、生きている NSWindow を指す
+                if let Ok(ptr) = target.ns_window()
+                    && !ptr.is_null()
+                {
+                    // SAFETY: メインスレッドで、生きている非 NULL の NSWindow を指す
                     mac_drag::start(unsafe { &*ptr.cast::<objc2_app_kit::NSWindow>() });
                 }
             })
@@ -1060,7 +1146,11 @@ pub(crate) fn fit_window_to_image(
     extra_width: Option<f64>,
     extra_height: Option<f64>,
 ) -> Result<(), String> {
-    if !(width > 0.0 && height > 0.0) {
+    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        return Err("画像サイズを取得できません".to_string());
+    }
+    let ratio = width / height;
+    if !(ratio.is_finite() && ratio > 0.0) {
         return Err("画像サイズを取得できません".to_string());
     }
     // 全画面を先に見る（keep_aspect_on_resize と同じ）。最小化中も大きさは変えない
@@ -1089,19 +1179,20 @@ pub(crate) fn fit_window_to_image(
     // 保つべき広さ。まだ覚えていなければ今のウィンドウの広さ
     let label = window.label();
     let area = lock.with(label, |state| state.area).unwrap_or(0.0);
-    let area = if area > 0.0 {
+    let area = if area.is_finite() && area > 0.0 {
         area
     } else {
         before
             .map(|(_, _, inner)| inner.to_logical::<f64>(scale))
             .map(|inner| inner.width * inner.height)
+            .filter(|a| a.is_finite() && *a > 0.0)
             .unwrap_or(0.0)
     };
 
     let work_area = current_work_area(&window.as_ref().window());
     let limit = screen_limit(work_area, scale);
-    let extra = (extra_width.unwrap_or(0.0), extra_height.unwrap_or(0.0));
-    let (w, h) = sized_to_aspect(width / height, extra, area, limit);
+    let extra = sanitize_extra(extra_width, extra_height);
+    let (w, h) = sized_to_aspect(ratio, extra, area, limit);
     let new_inner: PhysicalSize<u32> = LogicalSize::new(w, h).to_physical(scale);
 
     // 起動して最初の 1 枚は前回の左上に合わせる。ただし起動時に置いた場所から
@@ -1124,7 +1215,7 @@ pub(crate) fn fit_window_to_image(
     lock.with(label, |state| {
         // 縦横比の固定もここでかけておく（上で種類の姿へ置き直したときは外れているため。
         // フロントエンドの set_aspect_lock と同じ値）
-        state.ratio = Some(width / height);
+        state.ratio = Some(ratio);
         state.extra = extra;
         state.last = new_inner;
         state.reported = new_inner;

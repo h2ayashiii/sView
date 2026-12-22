@@ -1,5 +1,5 @@
 import { MkvPlayer } from "./mkv-player.js";
-import { normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
+import { mergeSettingsEvent, normalizeSettings, SETTINGS_DEFAULTS } from "./settings-defs.js";
 import { resolveShortcutAction } from "./shortcut-defs.js";
 import { createArchiveCache } from "./viewer/archive-cache.js";
 import { audioTrackLabel, audioTrackList, selectedAudioTrack } from "./viewer/audio-tracks.js";
@@ -98,6 +98,9 @@ let settings = { ...SETTINGS_DEFAULTS };
 // ウィンドウの枠を Rust 側へ知らせない（「メディアに合わせる」の人のウィンドウを
 // 「自由に変更」の枠へ置き直してしまう）
 let settingsReady = false;
+let settingsLoaded = false;
+/** @type {Record<string, any>} */
+let startupDeltas = {};
 
 // macOS だけ閉じるボタンを左上に置く（OS の慣習に合わせる）
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
@@ -123,6 +126,10 @@ let listDepth = 1;
 let entryPrefix = "";
 // 表示要求の世代。非同期読み込みの結果が古い場合は捨てる
 let showToken = 0;
+// openPath 要求の世代。前の list_images が遅れて戻ってきても上書きしない
+let openToken = 0;
+// 削除処理の実行中フラグ（連打・多重実行を防ぐ）
+let deleting = false;
 // 表示中のものが動画なら true（#image の代わりに #video を使う）
 let showingVideo = false;
 // 表示中のものが音楽なら true（#video で鳴らし、#audio にアートワークを出す）
@@ -308,6 +315,7 @@ function enterZoomMode() {
   // （見開きの箱は layoutBook() が絵の大きさにしているので、箱がそのまま絵になる）
   const el = zoomEl();
   const rect = el.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
   scale = Math.min(rect.width / natural.width, rect.height / natural.height);
   tx = rect.left + (rect.width - natural.width * scale) / 2;
   ty = rect.top + (rect.height - natural.height * scale) / 2;
@@ -426,7 +434,7 @@ function cancelPreloads(keepUrls = null) {
     if (keepUrls?.has(url)) continue;
     el.onload = null;
     el.onerror = null;
-    el.src = "";
+    el.removeAttribute("src");
     preloadingImages.delete(url);
   }
 }
@@ -742,7 +750,7 @@ img.addEventListener("error", () => {
 /** @returns {Promise<void>} */
 function imageSettled(el) {
   return new Promise((resolve) => {
-    if (el.complete && el.naturalWidth) {
+    if (el.complete) {
       resolve();
       return;
     }
@@ -936,6 +944,8 @@ function startMkvPlayer(path, options = {}) {
         showToast("FFmpeg で変換しながら再生しています", "notice", MKV_NOTICE_MS);
         return;
       }
+      player.destroy();
+      mkvPlayer = null;
       showError(`${e?.message ?? e}: ${baseName(path)}`);
     },
     onNotice: (message) => {
@@ -1574,8 +1584,10 @@ vbSeek.addEventListener("change", () => {
   finishVideoSeekDrag();
   vbSeek.blur();
 });
-// 値が変わらなかったときは change が届かないため pointerup でも解除する
+// 値が変わらなかったときは change が届かないため pointerup / pointercancel / blur でも解除する
 window.addEventListener("pointerup", finishVideoSeekDrag);
+window.addEventListener("pointercancel", finishVideoSeekDrag);
+window.addEventListener("blur", finishVideoSeekDrag);
 
 // ---- シークバー・音量つまみに乗せたときの吹き出し ----
 // style.css の @media (max-height: 220px) と揃える（この高さ以下ではサムネイルを出さない）
@@ -1734,6 +1746,14 @@ function imageSeekLabel(i) {
   return `${range} / ${images.length} · ${entries.map(entryLabel).join(" ＋ ")}`;
 }
 
+function cancelImageSeek() {
+  if (imageSeekTimer !== null) {
+    clearTimeout(imageSeekTimer);
+    imageSeekTimer = null;
+  }
+  imageSeekPending = false;
+}
+
 // つまみを動かしている間も、ファイル名と枚数はすぐに追従させ、画像の読み込みは間引く
 function seekImageTo(i) {
   if (i === index || i < 0 || i >= images.length) return;
@@ -1821,14 +1841,14 @@ function applyTipThumbs(urls, token) {
     };
     el.onerror = () => {
       if (token !== tipRenderToken) return;
-      el.hidden = true;
+      clearTipImg(el);
       finish();
     };
     el.src = url;
   }
 }
 
-function showImageTip(target, clientX, { cacheOnly = false } = {}) {
+function showImageTip(target, clientX, { cacheOnly = false, anchorRect = null } = {}) {
   lastTipClientX = clientX;
   const label = imageSeekLabel(target);
   if (ibTipLabel.textContent !== label) ibTipLabel.textContent = label;
@@ -1842,7 +1862,7 @@ function showImageTip(target, clientX, { cacheOnly = false } = {}) {
       seekPreview.cancel();
     }
     ibTipThumbs.hidden = true;
-    positionBarTip(ibTip, clientX, ibSeek);
+    positionBarTip(ibTip, clientX, ibSeek, anchorRect);
     return;
   }
   const entries = previewEntries(images, target, showingBook, settings.bookBinding);
@@ -1850,7 +1870,7 @@ function showImageTip(target, clientX, { cacheOnly = false } = {}) {
   const willRequest = !cacheOnly || ready;
   const key = `${archivePath ?? ""}\0${entries.join("\0")}`;
   if (key === lastTipKey && (lastTipRequested || !willRequest)) {
-    positionBarTip(ibTip, clientX, ibSeek);
+    positionBarTip(ibTip, clientX, ibSeek, anchorRect);
     return;
   }
   lastTipKey = key;
@@ -1861,7 +1881,7 @@ function showImageTip(target, clientX, { cacheOnly = false } = {}) {
   if (!ready) {
     ibTipThumbs.hidden = true;
   }
-  positionBarTip(ibTip, clientX, ibSeek);
+  positionBarTip(ibTip, clientX, ibSeek, anchorRect);
   if (willRequest) {
     seekPreview.request(entries, (urls) => applyTipThumbs(urls, token), { cacheOnly });
   } else {
@@ -1879,31 +1899,42 @@ ibNext.addEventListener("click", () => {
 });
 ibSeek.addEventListener("pointerdown", () => (imageSeekDragging = true));
 ibSeek.addEventListener("input", () => {
+  const r = ibSeek.getBoundingClientRect();
   syncRangeFill(ibSeek);
   const target = imageSeekTarget(Number(ibSeek.value));
   // 吹き出しはつまみの位置に出す。ドラッグ中は本体画面自体が切り替わるため、
   // 未キャッシュのサムネイルを追加展開して I/O やデコードが競合しないようにする
-  const r = ibSeek.getBoundingClientRect();
   const ratio = images.length > 1 ? Number(ibSeek.value) / (images.length - 1) : 0;
   const x = r.left + RANGE_THUMB_PX / 2 + ratio * (r.width - RANGE_THUMB_PX);
-  showImageTip(target, x, { cacheOnly: true });
+  showImageTip(target, x, { cacheOnly: true, anchorRect: r });
   seekImageTo(target);
 });
-// 離したところで終わる。値が変わらなかったときは change が届かないので pointerup で拾う
-// （フォーカスを残すと ← → でスライダーも動き、2 枚ずつ進んでしまうので外す）
-window.addEventListener("pointerup", () => {
+function finishImageSeekDrag() {
   if (!imageSeekDragging) return;
   imageSeekDragging = false;
+  if (imageSeekPending) {
+    cancelImageSeek();
+    show();
+  }
   ibSeek.blur();
   // 本モードで偶奇をそろえた分、つまみを表示中の位置に戻す
   syncImageSeek();
   if (index >= 0 && images.length) syncWindowTitle(`${baseName(images[index])} - sView`);
   if (!ibSeek.matches(":hover")) hideImageTip();
-});
+}
+// 離したところで終わる。値が変わらなかったときは change が届かないので pointerup 等で拾う
+// （フォーカスを残すと ← → でスライダーも動き、2 枚ずつ進んでしまうので外す）
+window.addEventListener("pointerup", finishImageSeekDrag);
+window.addEventListener("pointercancel", finishImageSeekDrag);
+window.addEventListener("blur", finishImageSeekDrag);
 ibSeek.addEventListener("pointermove", (e) => {
   if (imageSeekDragging || images.length < 2) return;
-  const i = Math.round(rangeRatioAt(ibSeek, e.clientX) * (images.length - 1));
-  showImageTip(imageSeekTarget(i), e.clientX);
+  const r = ibSeek.getBoundingClientRect();
+  const track = r.width - RANGE_THUMB_PX;
+  const ratio =
+    track > 0 ? Math.min(1, Math.max(0, (e.clientX - r.left - RANGE_THUMB_PX / 2) / track)) : 0;
+  const i = Math.round(ratio * (images.length - 1));
+  showImageTip(imageSeekTarget(i), e.clientX, { anchorRect: r });
 });
 ibSeek.addEventListener("pointerleave", () => {
   if (!imageSeekDragging) hideImageTip();
@@ -1914,12 +1945,15 @@ ibSeek.addEventListener("pointerleave", () => {
 // opts.current: 一覧にあればそのファイルを表示する
 // opts.preferredIndex: current が無いときの表示位置（一覧の長さに収める）
 async function openPath(path, opts = {}) {
+  cancelImageSeek();
+  const token = ++openToken;
   try {
     const res = await invoke("list_images", {
       path,
       kind: opts.kind ?? null,
       depth: opts.depth ?? null,
     });
+    if (token !== openToken) return;
     if (res.archive !== archivePath) clearBlobCache();
     if ((res.archive ?? null) !== archivePath || (res.dir ?? null) !== folderPath) {
       cancelPreloads();
@@ -1942,12 +1976,15 @@ async function openPath(path, opts = {}) {
     syncWatcher();
     await show();
   } catch (e) {
+    if (token !== openToken) return;
     showError(e);
   }
 }
 
 // 表示できる画像が無くなったときに、起動直後と同じ「ドロップ待ち」の姿へ戻す
 function clearView() {
+  cancelImageSeek();
+  openToken++;
   showToken++;
   clearPendingImageReady();
   clearPendingArtworkReady();
@@ -2169,6 +2206,7 @@ const { askDeleteConfirm, closeConfirm } = createDeleteConfirm({
 });
 
 async function deleteCurrent() {
+  if (deleting) return;
   if (!canDelete()) {
     if (showingBook)
       showToast("本モードでは削除できません（B で 1 ページ表示に戻せます）", "notice");
@@ -2176,49 +2214,54 @@ async function deleteCurrent() {
     return;
   }
   const path = images[index];
-  if (settings.confirmDelete) {
-    const answer = await askDeleteConfirm(path);
-    if (!answer.ok) return;
-    if (answer.skip) {
-      settings.confirmDelete = false;
-      saveSettings("confirmDelete");
-    }
-    // 確認している間に別の画像へ移っていたら、そのときの 1 枚を消さない
-    if (images[index] !== path) return;
-  }
-  // 再生中の動画・音楽はファイルを手放してから送る
-  const wasVideo = showingMedia;
-  unloadVideo();
+  deleting = true;
   try {
-    await invoke("delete_image", { path });
-  } catch (e) {
-    showError(e);
-    // 送れなかったら、止めた動画を表示し直す
-    if (wasVideo && images[index] === path) show();
-    return;
-  }
-  // 監視の合図を待たずにその場で一覧から外す
-  // （ネットワークドライブなど監視が効かない場所でも確実に反映する）。
-  // 送っている間に監視の読み直しで一覧が作り直されていることがあるので、位置は取り直す
-  // （元の位置のまま外すと、別のファイルを一覧から外してしまう）。
-  // 見つからなければ、読み直しで既に外れていて表示も移っている
-  seekPreview.evict(path);
-  const at = images.indexOf(path);
-  if (at >= 0) {
-    const wasShown = at === index;
-    images.splice(at, 1);
-    if (!images.length) {
-      clearView();
-    } else if (wasShown) {
-      if (index >= images.length) index = images.length - 1;
-      await show();
-    } else {
-      // 表示中のものは変えない（前にあったものが消えたら位置を 1 つ詰める）
-      if (at < index) index--;
-      updateChrome();
+    if (settings.confirmDelete) {
+      const answer = await askDeleteConfirm(path);
+      if (!answer.ok) return;
+      if (answer.skip) {
+        settings.confirmDelete = false;
+        saveSettings("confirmDelete");
+      }
+      // 確認している間に別の画像へ移っていたら、そのときの 1 枚を消さない
+      if (images[index] !== path) return;
     }
+    // 再生中の動画・音楽はファイルを手放してから送る
+    const wasVideo = showingMedia;
+    unloadVideo();
+    try {
+      await invoke("delete_image", { path });
+    } catch (e) {
+      showError(e);
+      // 送れなかったら、止めた動画を表示し直す
+      if (wasVideo && images[index] === path) show();
+      return;
+    }
+    // 監視の合図を待たずにその場で一覧から外す
+    // （ネットワークドライブなど監視が効かない場所でも確実に反映する）。
+    // 送っている間に監視の読み直しで一覧が作り直されていることがあるので、位置は取り直す
+    // （元の位置のまま外すと、別のファイルを一覧から外してしまう）。
+    // 見つからなければ、読み直しで既に外れていて表示も移っている
+    seekPreview.evict(path);
+    const at = images.indexOf(path);
+    if (at >= 0) {
+      const wasShown = at === index;
+      images.splice(at, 1);
+      if (!images.length) {
+        clearView();
+      } else if (wasShown) {
+        if (index >= images.length) index = images.length - 1;
+        await show();
+      } else {
+        // 表示中のものは変えない（前にあったものが消えたら位置を 1 つ詰める）
+        if (at < index) index--;
+        updateChrome();
+      }
+    }
+    showToast("ゴミ箱へ移動しました", "notice");
+  } finally {
+    deleting = false;
   }
-  showToast("ゴミ箱へ移動しました", "notice");
 }
 
 async function openDialog() {
@@ -2555,12 +2598,19 @@ stage.addEventListener("mousedown", (e) => {
 });
 window.addEventListener("mousemove", (e) => {
   if (!panning) return;
+  if (!(e.buttons & 1)) {
+    panning = null;
+    return;
+  }
   tx += e.clientX - panning.x;
   ty += e.clientY - panning.y;
   panning = { x: e.clientX, y: e.clientY };
   applyTransform();
 });
 window.addEventListener("mouseup", () => (panning = null));
+window.addEventListener("blur", () => {
+  panning = null;
+});
 
 // ---- input: 動画・音楽の上の押下（すぐ離すと再生 / 一時停止、押したまま動かすとウィンドウ移動） ----
 // 動画・音楽の表示中の #stage はドラッグ領域にしない（setFitMode）。付けたままだと押した瞬間に
@@ -2827,8 +2877,12 @@ function openStartupFile() {
 // ---- settings ----
 // 設定ウィンドウからの変更は "settings-changed" で届き、その場で反映する
 
+let lastAppliedAlwaysOnTop = null;
+let lastAppliedWatchFolder = null;
+
 function applySettings() {
-  app.style.background = hexToRgba(settings.backgroundColor, settings.backgroundOpacity / 100);
+  const opacity = Math.max(20, Math.min(100, Number(settings.backgroundOpacity) || 97));
+  app.style.background = hexToRgba(settings.backgroundColor, opacity / 100);
   applyCorners();
   app.classList.toggle("hide-filename", !settings.showFilename);
   img.style.imageRendering = settings.imageRendering;
@@ -2836,8 +2890,16 @@ function applySettings() {
   video.loop = mediaLoop();
   setVolume(mediaVolume());
   video.muted = mediaMuted();
-  appWindow.setAlwaysOnTop(!!settings.alwaysOnTop).catch(() => {});
-  syncWatcher();
+  const alwaysOnTop = !!settings.alwaysOnTop;
+  if (alwaysOnTop !== lastAppliedAlwaysOnTop) {
+    lastAppliedAlwaysOnTop = alwaysOnTop;
+    appWindow.setAlwaysOnTop(alwaysOnTop).catch(() => {});
+  }
+  const watchFolder = !!settings.watchFolder;
+  if (watchFolder !== lastAppliedWatchFolder) {
+    lastAppliedWatchFolder = watchFolder;
+    syncWatcher();
+  }
 }
 
 // 本体ウィンドウ側から設定を書き換える（削除確認の「今後確認しない」・音量・本の綴じ方）。
@@ -2849,7 +2911,7 @@ async function saveSettings(...keys) {
   const changes = Object.fromEntries(keys.map((key) => [key, settings[key]]));
   try {
     await invoke("save_settings", { settings: changes });
-    await emit("settings-changed", settings);
+    await emit("settings-changed", { source: appWindow.label, changes });
   } catch (e) {
     showError(e);
   }
@@ -3023,10 +3085,23 @@ window.addEventListener("blur", hideContextMenu);
 window.addEventListener("resize", hideContextMenu);
 
 listen("settings-changed", (event) => {
+  const next = mergeSettingsEvent(settings, event.payload, appWindow.label);
+  if (!next) return;
+  if (!settingsLoaded) {
+    const payload = /** @type {Record<string, any>} */ (event.payload);
+    const changes =
+      payload &&
+      typeof payload === "object" &&
+      payload.changes &&
+      typeof payload.changes === "object"
+        ? payload.changes
+        : payload;
+    Object.assign(startupDeltas, changes);
+  }
   const previousMode = settings.windowSizeMode;
   const previousBinding = settings.bookBinding;
   const previousFfmpeg = settings.ffmpegPath;
-  settings = normalizeSettings(event.payload);
+  settings = next;
   settingsReady = true;
   applySettings();
   if (!settings.videoSeekPreview || settings.ffmpegPath !== previousFfmpeg) {
@@ -3044,10 +3119,17 @@ listen("settings-changed", (event) => {
 
 invoke("load_settings")
   .then((saved) => {
-    settings = normalizeSettings(saved);
+    settingsLoaded = true;
+    const base = saved && typeof saved === "object" ? saved : {};
+    settings = normalizeSettings({ ...base, ...startupDeltas });
+    startupDeltas = {};
     applySettings();
   })
-  .catch(() => applySettings())
+  .catch(() => {
+    settingsLoaded = true;
+    startupDeltas = {};
+    applySettings();
+  })
   .finally(() => {
     settingsReady = true;
     if (pendingOpenFile) {

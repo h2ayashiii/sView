@@ -150,15 +150,19 @@ pub(crate) fn split_laced_frames(data: &[u8], lacing: u8) -> Option<Vec<Vec<u8>>
             if count > 1 {
                 let (first, len) = slice_vint(&data[p..])?;
                 p += len;
-                let mut size = first as i64;
+                let mut size = i64::try_from(first).ok()?;
+                if size as usize > data.len() {
+                    return None;
+                }
                 sizes.push(size as usize);
                 for _ in 0..count - 2 {
                     let (raw, len) = slice_vint(&data[p..])?;
                     p += len;
                     // 符号付き: 値から (2^(7*len-1) - 1) を引く
                     let bias = (1i64 << (7 * len - 1)) - 1;
-                    size += raw as i64 - bias;
-                    if size < 0 {
+                    let delta = i64::try_from(raw).ok()?.checked_sub(bias)?;
+                    size = size.checked_add(delta)?;
+                    if size < 0 || size as usize > data.len() {
                         return None;
                     }
                     sizes.push(size as usize);
@@ -167,13 +171,16 @@ pub(crate) fn split_laced_frames(data: &[u8], lacing: u8) -> Option<Vec<Vec<u8>>
         }
         _ => return None,
     }
-    let used: usize = sizes.iter().sum();
+    let used = sizes
+        .iter()
+        .try_fold(0usize, |acc, &s| acc.checked_add(s))?;
     let rest = data.len().checked_sub(p)?.checked_sub(used)?;
     sizes.push(rest);
     let mut out = Vec::with_capacity(count);
     for size in sizes {
-        out.push(data.get(p..p + size)?.to_vec());
-        p += size;
+        let end = p.checked_add(size)?;
+        out.push(data.get(p..end)?.to_vec());
+        p = end;
     }
     Some(out)
 }
@@ -458,14 +465,17 @@ pub(crate) fn read_cues<R: Read + Seek>(
         }
         let point_end = r.stream_position()? + size;
         let mut time = None;
-        let mut clusters = Vec::new();
+        let mut first_cluster = None;
         while r.stream_position()? < point_end {
             let (id, size) = read_element_header(r)?;
             let size = size.ok_or_else(|| invalid_data("Cues が壊れています"))?;
             match id {
                 MKV_CUE_TIME => time = Some(read_ebml_uint(r, size)?),
                 MKV_CUE_TRACK_POSITIONS => {
-                    let positions_end = r.stream_position()? + size;
+                    let positions_end = r
+                        .stream_position()?
+                        .checked_add(size)
+                        .ok_or_else(|| invalid_data("Cues が壊れています"))?;
                     let (mut track, mut cluster) = (None, None);
                     while r.stream_position()? < positions_end {
                         let (id, size) = read_element_header(r)?;
@@ -476,16 +486,18 @@ pub(crate) fn read_cues<R: Read + Seek>(
                             _ => r.seek_relative(size as i64)?,
                         }
                     }
-                    if let (Some(track), Some(cluster)) = (track, cluster)
+                    if first_cluster.is_none()
+                        && let (Some(track), Some(cluster)) = (track, cluster)
                         && track == video_track
+                        && let Some(pos) = segment_start.checked_add(cluster)
                     {
-                        clusters.push(segment_start + cluster);
+                        first_cluster = Some(pos);
                     }
                 }
                 _ => r.seek_relative(size as i64)?,
             }
         }
-        if let (Some(time), Some(&cluster)) = (time, clusters.first()) {
+        if let (Some(time), Some(cluster)) = (time, first_cluster) {
             out.push((time as i64, cluster));
         }
         r.seek(std::io::SeekFrom::Start(point_end))?;
@@ -1056,7 +1068,11 @@ pub(crate) fn parse_aac_config(asc: &[u8]) -> Option<(u8, u32, u32)> {
             return None;
         }
         let bits = u64::from_be_bytes([0, 0, 0, asc[1], asc[2], asc[3], asc[4], 0]);
-        (((bits >> 15) & 0xFF_FFFF) as u32, None)
+        let rate = ((bits >> 15) & 0xFF_FFFF) as u32;
+        if rate == 0 {
+            return None;
+        }
+        (rate, Some(asc[4]))
     } else {
         (*AAC_SAMPLE_RATES.get(index as usize)?, Some(asc[1]))
     };
@@ -1339,8 +1355,16 @@ impl MatroskaSource {
     }
 
     fn ticks_to_units(&self, ticks: i64, timescale: u64) -> i64 {
-        ((ticks as i128 * self.scale_ns as i128 * timescale as i128 + 500_000_000) / 1_000_000_000)
-            as i64
+        let prod = i128::from(ticks)
+            .saturating_mul(i128::from(self.scale_ns))
+            .saturating_mul(i128::from(timescale));
+        let half = 500_000_000i128;
+        let rounded = if prod >= 0 {
+            prod.saturating_add(half)
+        } else {
+            prod.saturating_sub(half)
+        };
+        (rounded / 1_000_000_000).clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
     fn probe_reorder(&mut self, video_track: u64) -> std::io::Result<i64> {
@@ -1370,11 +1394,22 @@ impl MatroskaSource {
     fn seek(&mut self, video_track: u64, seconds: f64) -> std::io::Result<f64> {
         let target = (seconds.max(0.0) * 1e9 / self.scale_ns as f64) as i64;
         let starts: Vec<u64> = if !self.cues.is_empty() {
-            let i = self
+            let mut idx = self
                 .cues
                 .partition_point(|c| c.0 <= target)
                 .saturating_sub(1);
-            vec![self.cues[i].1, self.first_cluster]
+            let mut candidates = Vec::new();
+            let mut step = 1usize;
+            loop {
+                candidates.push(self.cues[idx].1);
+                if idx == 0 {
+                    break;
+                }
+                idx = idx.saturating_sub(step);
+                step = step.saturating_mul(2);
+            }
+            candidates.push(self.first_cluster);
+            candidates
         } else {
             if self.clusters.is_none() {
                 let index = scan_cluster_index(&mut self.walker.r, self.first_cluster);
@@ -1975,25 +2010,35 @@ impl MkvStream {
     /// Matroska / WebM の無変換リマックス（H.264 / HEVC / VP9 / M3+ AV1）
     fn read_matroska_remux_fragment(&mut self) -> std::io::Result<Vec<u8>> {
         loop {
+            if self.abort_read.load(Ordering::Relaxed) {
+                return Ok(Vec::new());
+            }
             let StreamSource::Matroska(mkv) = &mut self.source else {
                 unreachable!();
             };
             let min_span = (REMUX_FRAGMENT_SECONDS * 1e9 / mkv.scale_ns as f64) as i64;
             let mut video: Vec<MkvFrame> = Vec::new();
             let mut audio: Vec<MkvFrame> = Vec::new();
+            let mut max_video_ts = i64::MIN;
             let mut bytes = 0usize;
             let mut next_keyframe = None;
             while let Some(frame) = mkv.walker.next(true)? {
+                if self.abort_read.load(Ordering::Relaxed) {
+                    return Ok(Vec::new());
+                }
                 if frame.track == self.video.number {
                     if frame.keyframe && !video.is_empty() {
                         let first = video[0].timestamp;
-                        let last = video.iter().map(|f| f.timestamp).max().unwrap_or(first);
-                        if last - first >= min_span || bytes >= REMUX_FRAGMENT_SOFT_BYTES {
+                        let last = max_video_ts.max(first);
+                        if last.saturating_sub(first) >= min_span
+                            || bytes >= REMUX_FRAGMENT_SOFT_BYTES
+                        {
                             next_keyframe = Some(frame.timestamp);
                             mkv.walker.push_back(frame);
                             break;
                         }
                     }
+                    max_video_ts = max_video_ts.max(frame.timestamp);
                     bytes += frame.data.len();
                     video.push(frame);
                 } else {
@@ -2171,7 +2216,8 @@ impl MkvStream {
                         self.audio_next = None;
                         match &mut self.source {
                             StreamSource::Matroska(mkv) => {
-                                let _ = mkv.seek(self.video.number, kf_sec);
+                                mkv.seek(self.video.number, kf_sec)
+                                    .map_err(|e| format!("シークに失敗しました: {e}"))?;
                             }
                             StreamSource::Mp4(mp4) => {
                                 mp4.seek(kf_sec);
@@ -2414,7 +2460,7 @@ impl MkvStream {
             .map(|((frame, duration), (pts, dts))| Sample {
                 data: decode_block(frame.data, &self.video.decoders, REMUX_MAX_FRAME_BYTES)
                     .unwrap_or_default(),
-                duration: duration as u32,
+                duration: duration.clamp(1, u32::MAX as i64) as u32,
                 composition_offset: (pts - dts).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                 keyframe: frame.keyframe,
             })
@@ -2535,7 +2581,7 @@ pub(crate) fn video_decode_times(
             limit = 0;
         }
         for (i, d) in dts.iter_mut().take(k).enumerate() {
-            *d = limit * i as i64 / k as i64;
+            *d = (i128::from(limit) * i as i128 / k as i128) as i64;
         }
     }
     // 必ず増えていくようにする（時刻の重なったフレームがあっても壊れないように）

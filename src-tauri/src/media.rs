@@ -121,48 +121,53 @@ pub(crate) fn media_kind(path: &Path) -> Option<MediaKind> {
 pub(crate) fn is_archive(path: &Path) -> bool {
     has_ext(path, ARCHIVE_EXTS)
 }
-/// 数値部分を数値として比較する自然順ソート（大文字小文字は無視）
+/// 数値部分を数値として比較する自然順ソート（大文字小文字は無視・ヒープ確保なし）
 /// 例: img2.png < img10.png
 pub(crate) fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let a: Vec<char> = a.to_lowercase().chars().collect();
-    let b: Vec<char> = b.to_lowercase().chars().collect();
-    let (mut i, mut j) = (0, 0);
+    let mut ia = a.chars().flat_map(char::to_lowercase).peekable();
+    let mut ib = b.chars().flat_map(char::to_lowercase).peekable();
     loop {
-        match (a.get(i), b.get(j)) {
+        match (ia.peek().copied(), ib.peek().copied()) {
             (None, None) => return Ordering::Equal,
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
-            (Some(&ca), Some(&cb)) => {
-                if ca.is_ascii_digit() && cb.is_ascii_digit() {
-                    let (mut x, mut y) = (i, j);
-                    while a.get(x).is_some_and(|c| c.is_ascii_digit()) {
-                        x += 1;
-                    }
-                    while b.get(y).is_some_and(|c| c.is_ascii_digit()) {
-                        y += 1;
-                    }
-                    let na: &[char] = &a[i..x];
-                    let nb: &[char] = &b[j..y];
-                    // 先頭ゼロを除いた桁数 → 辞書順、で数値比較と同等
-                    let ta = na.iter().position(|&c| c != '0').unwrap_or(na.len());
-                    let tb = nb.iter().position(|&c| c != '0').unwrap_or(nb.len());
-                    let (da, db) = (&na[ta..], &nb[tb..]);
-                    let ord = da.len().cmp(&db.len()).then_with(|| da.cmp(db));
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                    i = x;
-                    j = y;
-                } else {
-                    match ca.cmp(&cb) {
-                        Ordering::Equal => {
-                            i += 1;
-                            j += 1;
+            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                // 先頭ゼロを飛ばす
+                while ia.peek() == Some(&'0') {
+                    ia.next();
+                }
+                while ib.peek() == Some(&'0') {
+                    ib.next();
+                }
+                // 先頭ゼロを除いた桁数 → 最初の非一致桁で比較（大きな桁数でもオーバーフローしない）
+                let mut first_diff = Ordering::Equal;
+                loop {
+                    let da = ia.peek().copied().filter(char::is_ascii_digit);
+                    let db = ib.peek().copied().filter(char::is_ascii_digit);
+                    match (da, db) {
+                        (Some(xa), Some(xb)) => {
+                            if first_diff == Ordering::Equal {
+                                first_diff = xa.cmp(&xb);
+                            }
+                            ia.next();
+                            ib.next();
                         }
-                        ord => return ord,
+                        (Some(_), None) => return Ordering::Greater,
+                        (None, Some(_)) => return Ordering::Less,
+                        (None, None) => break,
                     }
                 }
+                if first_diff != Ordering::Equal {
+                    return first_diff;
+                }
             }
+            (Some(ca), Some(cb)) => match ca.cmp(&cb) {
+                Ordering::Equal => {
+                    ia.next();
+                    ib.next();
+                }
+                ord => return ord,
+            },
         }
     }
 }

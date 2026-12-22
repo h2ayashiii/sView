@@ -288,10 +288,14 @@ pub(crate) fn mp4_traf(run: &TrackRun, data_offset: u32) -> Vec<u8> {
     let tfdt = mp4_full_box(b"tfdt", 1, 0, &run.base_decode_time.to_be_bytes());
     // data-offset, sample-duration, sample-size, sample-flags（, composition-time-offset）
     let mut flags = 0x0001 | 0x0100 | 0x0200 | 0x0400;
-    if run.has_composition_offsets {
+    let entry_len = if run.has_composition_offsets {
         flags |= 0x0800;
-    }
-    let mut body = (run.samples.len() as u32).to_be_bytes().to_vec();
+        16
+    } else {
+        12
+    };
+    let mut body = Vec::with_capacity(8 + run.samples.len() * entry_len);
+    body.extend_from_slice(&(run.samples.len() as u32).to_be_bytes());
     body.extend_from_slice(&data_offset.to_be_bytes());
     for s in &run.samples {
         body.extend_from_slice(&s.duration.to_be_bytes());
@@ -303,7 +307,11 @@ pub(crate) fn mp4_traf(run: &TrackRun, data_offset: u32) -> Vec<u8> {
     }
     // version 1: composition offset を符号付きで書く（並べ替えが見積もりより深いときに負になりうる）
     let trun = mp4_full_box(b"trun", 1, flags, &body);
-    mp4_box(b"traf", &[tfhd, tfdt, trun].concat())
+    let mut traf_body = Vec::with_capacity(tfhd.len() + tfdt.len() + trun.len());
+    traf_body.extend_from_slice(&tfhd);
+    traf_body.extend_from_slice(&tfdt);
+    traf_body.extend_from_slice(&trun);
+    mp4_box(b"traf", &traf_body)
 }
 
 pub(crate) fn append_fragment(
@@ -316,23 +324,30 @@ pub(crate) fn append_fragment(
     if runs.is_empty() {
         return;
     }
-    let moof = |offsets: &[u32]| {
-        let mut body = mp4_full_box(b"mfhd", 0, 0, &sequence.to_be_bytes());
-        for (run, offset) in runs.iter().zip(offsets) {
-            body.extend(mp4_traf(run, *offset));
-        }
-        mp4_box(b"moof", &body)
-    };
-    // data_offset の値で moof の大きさは変わらないので、一度作って大きさを測る
-    let moof_size = moof(&vec![0; runs.len()]).len() as u32;
-    let mut offsets = Vec::with_capacity(runs.len());
-    let mut offset = moof_size + 8;
+    // moof(8) + mfhd(16) + 各 traf(8 + tfhd(16) + tfdt(20) + trun(20 + n * (12 or 16)))
+    let moof_size: usize = 8
+        + 16
+        + runs
+            .iter()
+            .map(|r| {
+                let entry_len = if r.has_composition_offsets { 16 } else { 12 };
+                8 + 16 + 20 + 20 + r.samples.len() * entry_len
+            })
+            .sum::<usize>();
+    let mdat_payload: usize = runs
+        .iter()
+        .map(|r| r.samples.iter().map(|s| s.data.len()).sum::<usize>())
+        .sum();
+    let mut moof_body = Vec::with_capacity(moof_size - 8);
+    moof_body.extend_from_slice(&mp4_full_box(b"mfhd", 0, 0, &sequence.to_be_bytes()));
+    let mut offset = (moof_size + 8) as u32;
     for run in &runs {
-        offsets.push(offset);
+        moof_body.extend_from_slice(&mp4_traf(run, offset));
         offset += run.samples.iter().map(|s| s.data.len() as u32).sum::<u32>();
     }
-    let moof_bytes = moof(&offsets);
-    let mdat_size = offset - moof_size;
+    let moof_bytes = mp4_box(b"moof", &moof_body);
+    debug_assert_eq!(moof_bytes.len(), moof_size);
+    let mdat_size = (8 + mdat_payload) as u32;
     out.reserve(moof_bytes.len() + mdat_size as usize);
     out.extend_from_slice(&moof_bytes);
     out.extend_from_slice(&mdat_size.to_be_bytes());

@@ -1,6 +1,7 @@
 import { ffmpegStatusBadge } from "./ffmpeg-format.js";
 import {
   HIDDEN_DEFAULTS,
+  mergeSettingsEvent,
   normalizeSettings,
   SETTINGS_DEFAULTS,
   SETTINGS_SECTIONS,
@@ -18,6 +19,7 @@ const invoke =
 const emit = tauri.event?.emit ?? (() => Promise.resolve());
 const listen = tauri.event?.listen ?? (() => Promise.resolve());
 const settingsWindow = tauri.window?.getCurrentWindow?.() ?? null;
+const ownLabel = settingsWindow?.label ?? "settings";
 
 // 閉じても破棄はされず（Rust 側で隠すだけ）、次に開くときは同じウィンドウを使う
 function closeWindow() {
@@ -66,15 +68,50 @@ function setStatus(text, isError = false) {
   if (!isError) statusTimer = setTimeout(() => (statusEl.textContent = ""), 1200);
 }
 
+let settingsLoaded = false;
+/** @type {Record<string, any>} */
+let startupDeltas = {};
+
 // settings.json には changes の項目だけを書く（Windows ではファイルごとに別のプロセスで、
 // 全体を書き戻すとほかのプロセスで変えた項目を古い値へ戻してしまう）
 async function persist(changes) {
   try {
     await invoke("save_settings", { settings: changes });
+    emit("settings-changed", { source: ownLabel, changes }).catch(() => {});
     setStatus("保存しました");
   } catch (e) {
     setStatus(String(e), true);
   }
+}
+
+let pendingPersist = {};
+let persistTimer = null;
+let pendingLiveEmit = {};
+let liveEmitFrame = null;
+
+function flushLiveEmit() {
+  if (liveEmitFrame !== null) {
+    cancelAnimationFrame(liveEmitFrame);
+    liveEmitFrame = null;
+  }
+  const keys = Object.keys(pendingLiveEmit);
+  if (!keys.length) return;
+  const changes = pendingLiveEmit;
+  pendingLiveEmit = {};
+  emit("settings-changed", { source: ownLabel, changes }).catch(() => {});
+}
+
+function flushPersist() {
+  flushLiveEmit();
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  const keys = Object.keys(pendingPersist);
+  if (!keys.length) return;
+  const batch = pendingPersist;
+  pendingPersist = {};
+  persist(batch);
 }
 
 // 設定ウィンドウは「背景の不透明度」によらず常に不透明（100%）で表示する
@@ -82,13 +119,26 @@ function applySettingsTheme() {
   applyTheme({ ...settings, backgroundOpacity: 100 });
 }
 
-// 本体ウィンドウは この通知を受けて即座に見た目・挙動を更新する
-function update(key, value) {
+// 本体ウィンドウはこの通知を受けて即座に見た目・挙動を更新する
+function update(key, value, live = false) {
   settings[key] = value;
   applySettingsTheme();
-  emit("settings-changed", settings).catch(() => {});
+  if (live) {
+    // ドラッグ中は描画フレーム単位にまとめて通知し、ディスク保存はデバウンスして行う
+    pendingLiveEmit[key] = value;
+    if (liveEmitFrame === null) {
+      liveEmitFrame = requestAnimationFrame(flushLiveEmit);
+    }
+    pendingPersist[key] = value;
+    clearTimeout(persistTimer);
+    persistTimer = setTimeout(flushPersist, 200);
+    return;
+  }
   persist({ [key]: value });
 }
+
+window.addEventListener("blur", flushPersist);
+window.addEventListener("beforeunload", flushPersist);
 
 // type: "action" の行から呼ぶ処理。settings-defs.js は本体ウィンドウからも読む
 // 純粋なデータなので、実際の処理はこちら側に置く
@@ -150,8 +200,9 @@ function buildRow(item) {
     const render = (v) => (value.textContent = `${v}${item.unit ?? ""}`);
     input.addEventListener("input", () => {
       render(input.value);
-      update(item.key, Number(input.value));
+      update(item.key, Number(input.value), true);
     });
+    input.addEventListener("change", flushPersist);
     controls.set(item.key, (v) => {
       input.value = v;
       render(v);
@@ -161,7 +212,8 @@ function buildRow(item) {
   } else if (item.type === "color") {
     const input = document.createElement("input");
     input.type = "color";
-    input.addEventListener("input", () => update(item.key, input.value));
+    input.addEventListener("input", () => update(item.key, input.value, true));
+    input.addEventListener("change", flushPersist);
     controls.set(item.key, (v) => (input.value = v));
     control.appendChild(input);
     label.htmlFor = input.id = `set-${item.key}`;
@@ -209,11 +261,24 @@ function buildRow(item) {
 }
 
 // 関連付けの行（画像・動画・音楽のタブに 1 つずつ）の読み直し。
-// どれかで関連付けると他の種類の状態も変わりうるので、まとめて読み直す
-const assocLoaders = [];
+// file_association_status は全種別をまとめて返すため、1 回だけ呼んで各行に配る
+const assocRenderers = [];
+let assocToken = 0;
+let assocStatus = null;
+let assocDirtyOnFocus = false;
 
-function reloadAssociations() {
-  return Promise.all(assocLoaders.map((load) => load().catch(() => {})));
+function reloadAssociations({ preserveSelection = false } = {}) {
+  const token = ++assocToken;
+  return invoke("file_association_status")
+    .then((status) => {
+      if (token !== assocToken) return;
+      assocStatus = status;
+      for (const renderRow of assocRenderers) renderRow(status, { preserveSelection });
+    })
+    .catch((e) => {
+      if (token !== assocToken) return;
+      setStatus(String(e), true);
+    });
 }
 
 // 拡張子の関連付け。状態は OS から読むので settings には入れない。
@@ -244,6 +309,7 @@ function buildAssociationRow(item) {
   const apply = document.createElement("button");
   apply.className = "ghost primary";
   apply.textContent = item.buttonLabel ?? "関連付ける";
+  apply.disabled = true;
   actions.append(selectAll, selectNone, apply);
 
   // 結果の案内文は長いので、フッターではなくこの行の中に出す
@@ -253,16 +319,14 @@ function buildAssociationRow(item) {
   row.append(label, grid, actions, note);
 
   const boxes = [];
-  // 最後に読んだ OS の状態（他の種類の拡張子も含む）
-  let status = null;
   const setAll = (checked) => {
     for (const b of boxes) b.checked = checked;
   };
   selectAll.addEventListener("click", () => setAll(true));
   selectNone.addEventListener("click", () => setAll(false));
 
-  const load = async () => {
-    status = await invoke("file_association_status");
+  const renderRow = (status, { preserveSelection = false } = {}) => {
+    const prevChecked = new Map(boxes.map((b) => [b.value, b.checked]));
     const items = status.items.filter((i) => i.kind === item.kind);
     grid.replaceChildren();
     boxes.length = 0;
@@ -273,8 +337,12 @@ function buildAssociationRow(item) {
       const box = document.createElement("input");
       box.type = "checkbox";
       box.value = ext;
-      // この種類をまだ何も関連付けていなければ、全部を選んだ状態から始める
-      box.checked = anyAssociated ? associated : true;
+      if (preserveSelection && prevChecked.has(ext)) {
+        box.checked = prevChecked.get(ext);
+      } else {
+        // この種類をまだ何も関連付けていなければ、全部を選んだ状態から始める
+        box.checked = anyAssociated ? associated : true;
+      }
       const name = document.createElement("span");
       name.textContent = `.${ext}`;
       wrap.append(box, name);
@@ -288,16 +356,18 @@ function buildAssociationRow(item) {
       grid.appendChild(wrap);
       boxes.push(box);
     }
+    apply.disabled = !status;
   };
-  assocLoaders.push(load);
+  assocRenderers.push(renderRow);
 
   apply.addEventListener("click", async () => {
+    if (!assocStatus) return;
     const exts = boxes.filter((b) => b.checked).map((b) => b.value);
     // Windows は渡した一覧で sView の登録を作り直す（外れた拡張子は登録から消える）ので、
     // 他の種類はいま関連付いているものをそのまま渡して残す。
     // macOS は渡した拡張子を既定にするだけなので、この種類の分だけでよい
-    if (status?.platform === "windows") {
-      for (const i of status.items) {
+    if (assocStatus.platform === "windows") {
+      for (const i of assocStatus.items) {
         if (i.kind !== item.kind && i.associated) exts.push(i.ext);
       }
     }
@@ -306,20 +376,25 @@ function buildAssociationRow(item) {
     try {
       const message = await invoke("apply_file_associations", { exts });
       note.textContent = message;
-      await reloadAssociations();
+      assocDirtyOnFocus = assocStatus.platform === "windows";
+      await reloadAssociations({ preserveSelection: false });
     } catch (e) {
       setStatus(String(e), true);
     } finally {
-      apply.disabled = false;
+      apply.disabled = !assocStatus;
     }
   });
 
-  load().catch((e) => setStatus(String(e), true));
   return row;
 }
 
-// Windows の設定画面で選び終えて戻ってきたら、状態を読み直す
-window.addEventListener("focus", () => reloadAssociations());
+// Windows の設定画面で選び終えて戻ってきたら、状態を読み直す（未適用チェックは保つ）
+window.addEventListener("focus", () => {
+  if (assocDirtyOnFocus || !assocStatus) {
+    assocDirtyOnFocus = false;
+    reloadAssociations({ preserveSelection: true });
+  }
+});
 
 // タブを切り替える。設定ウィンドウは閉じても隠すだけなので、次に開いたときも同じタブのまま
 function selectTab(id) {
@@ -373,12 +448,22 @@ function render() {
   applySettingsTheme();
 }
 
-// 本体ウィンドウ側でも設定は変わる（削除確認の「今後確認しない」）。
-// こちらを操作している間は自分の emit が跳ね返ってくるだけなので、
-// フォーカスが無いときだけ受け取って表示を合わせる
+// 本体ウィンドウや別ウィンドウ側での設定変更を差分マージで受け取る（自分の emit は source で弾く）
 listen("settings-changed", (event) => {
-  if (document.hasFocus()) return;
-  settings = normalizeSettings(event.payload);
+  const next = mergeSettingsEvent(settings, event.payload, ownLabel);
+  if (!next) return;
+  if (!settingsLoaded) {
+    const payload = /** @type {Record<string, any>} */ (event.payload);
+    const changes =
+      payload &&
+      typeof payload === "object" &&
+      payload.changes &&
+      typeof payload.changes === "object"
+        ? payload.changes
+        : payload;
+    Object.assign(startupDeltas, changes);
+  }
+  settings = next;
   render();
 });
 
@@ -387,19 +472,24 @@ document.getElementById("s-reset").addEventListener("click", () => {
   const kept = Object.fromEntries(Object.keys(HIDDEN_DEFAULTS).map((k) => [k, settings[k]]));
   settings = { ...SETTINGS_DEFAULTS, ...kept };
   render();
-  emit("settings-changed", settings).catch(() => {});
   // 書くのは設定ウィンドウに出している項目だけ（音量などは、ほかのプロセスで変えた値を残す）
   const shown = Object.keys(SETTINGS_DEFAULTS).filter((k) => !(k in HIDDEN_DEFAULTS));
   persist(Object.fromEntries(shown.map((k) => [k, settings[k]])));
 });
 
 build();
+reloadAssociations();
 invoke("load_settings")
   .then((saved) => {
-    settings = normalizeSettings(saved);
+    settingsLoaded = true;
+    const base = saved && typeof saved === "object" ? saved : {};
+    settings = normalizeSettings({ ...base, ...startupDeltas });
+    startupDeltas = {};
     render();
   })
   .catch((e) => {
+    settingsLoaded = true;
+    startupDeltas = {};
     render();
     setStatus(String(e), true);
   });

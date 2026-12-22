@@ -34,6 +34,8 @@ export class MkvPlayer {
     this.id = null;
     this.info = null;
     this.mediaSource = null;
+    this.objectUrl = null;
+    this.cancelOpen = null;
     this.sourceBuffer = null;
     this.audioBuffer = null;
     this.eof = false;
@@ -128,7 +130,10 @@ export class MkvPlayer {
       if (this.closed) return;
       this.run();
     } catch (e) {
-      if (!this.closed) this.options.onError?.(e);
+      if (!this.closed) {
+        this.destroy();
+        this.options.onError?.(e);
+      }
     }
   }
 
@@ -230,9 +235,28 @@ export class MkvPlayer {
     const mediaSource = new MediaSource();
     this.mediaSource = mediaSource;
     const url = URL.createObjectURL(mediaSource);
-    const opened = new Promise((resolve) =>
-      mediaSource.addEventListener("sourceopen", resolve, { once: true })
-    );
+    this.objectUrl = url;
+    /** @type {Promise<void>} */
+    const opened = new Promise((resolve) => {
+      const cleanup = () => {
+        mediaSource.removeEventListener("sourceopen", onOpen);
+        if (this.objectUrl === url) {
+          URL.revokeObjectURL(url);
+          this.objectUrl = null;
+        }
+        if (this.cancelOpen === onCancel) this.cancelOpen = null;
+      };
+      const onOpen = () => {
+        cleanup();
+        resolve();
+      };
+      const onCancel = () => {
+        cleanup();
+        resolve();
+      };
+      this.cancelOpen = onCancel;
+      mediaSource.addEventListener("sourceopen", onOpen, { once: true });
+    });
     this.video.src = url;
     if (this.options.playbackRate != null) {
       this.video.defaultPlaybackRate = this.options.playbackRate;
@@ -240,7 +264,6 @@ export class MkvPlayer {
     }
     this.options.play?.();
     await opened;
-    URL.revokeObjectURL(url);
     if (this.closed) return;
     const videoMime = this.info.separateAudio
       ? MkvPlayer.mime(this.info.videoCodec, null)
@@ -323,7 +346,7 @@ export class MkvPlayer {
         this.nudgeGap(false);
       } catch (e) {
         if (this.closed) return;
-        this.closed = true;
+        this.destroy();
         this.options.onError?.(e);
         return;
       }
@@ -560,8 +583,13 @@ export class MkvPlayer {
 
   // 読み込みを止めて Rust 側のファイルを閉じる。<video> の src は呼び出し側が外す
   destroy() {
-    if (this.closed && this.id == null) return;
+    if (this.closed && this.id == null && !this.cancelOpen && !this.objectUrl) return;
     this.closed = true;
+    this.cancelOpen?.();
+    if (this.objectUrl) {
+      URL.revokeObjectURL(this.objectUrl);
+      this.objectUrl = null;
+    }
     for (const type of ["timeupdate", "play", "playing"]) {
       this.video.removeEventListener(type, this.onEvent);
     }
