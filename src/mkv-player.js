@@ -236,6 +236,7 @@ export class MkvPlayer {
     this.mediaSource = mediaSource;
     const url = URL.createObjectURL(mediaSource);
     this.objectUrl = url;
+    /** @type {Promise<void>} */
     const opened = new Promise((resolve) => {
       const cleanup = () => {
         mediaSource.removeEventListener("sourceopen", onOpen);

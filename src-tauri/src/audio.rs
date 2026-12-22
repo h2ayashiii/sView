@@ -19,10 +19,10 @@ pub(crate) fn read_audio_tags(path: &Path) -> Option<lofty::file::TaggedFile> {
     use lofty::config::ParseOptions;
     use lofty::probe::Probe;
     let read = || -> Result<lofty::file::TaggedFile, Box<dyn std::error::Error>> {
-        let opts = ParseOptions::new()
-            .read_properties(false)
-            .allocation_limit(MAX_ARTWORK_BYTES as usize);
-        Ok(Probe::open(path)?.guess_file_type()?.options(opts).read()?)
+        Ok(Probe::open(path)?
+            .guess_file_type()?
+            .options(ParseOptions::new().read_properties(false))
+            .read()?)
     };
     read()
         .map_err(|e| log::warn!("音楽ファイルのタグを読めません ({}): {e}", path.display()))
@@ -62,23 +62,18 @@ pub(crate) fn audio_info(path: String) -> Result<AudioInfo, String> {
 pub(crate) fn embedded_artwork(path: &Path) -> Option<Vec<u8>> {
     use lofty::picture::PictureType;
     use lofty::prelude::*;
-    let mut file = read_audio_tags(path)?;
-    let mut first = None;
-    for tag in file.tags_mut() {
-        for pic in tag.take_pictures() {
-            let len = pic.data().len() as u64;
-            if len == 0 || len > MAX_ARTWORK_BYTES {
-                continue;
-            }
-            if pic.pic_type() == PictureType::CoverFront {
-                return Some(pic.into_data());
-            }
-            if first.is_none() {
-                first = Some(pic);
-            }
-        }
-    }
-    first.map(lofty::picture::Picture::into_data)
+    let file = read_audio_tags(path)?;
+    let pictures: Vec<_> = file
+        .tags()
+        .iter()
+        .flat_map(|t| t.pictures())
+        .filter(|p| !p.data().is_empty() && p.data().len() as u64 <= MAX_ARTWORK_BYTES)
+        .collect();
+    pictures
+        .iter()
+        .find(|p| p.pic_type() == PictureType::CoverFront)
+        .or_else(|| pictures.first())
+        .map(|p| p.data().to_vec())
 }
 
 /// 同じフォルダにあるジャケット画像（cover.jpg / folder.png など）。
