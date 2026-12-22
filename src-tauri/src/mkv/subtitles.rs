@@ -208,15 +208,13 @@ fn strip_font_tag(rest: &str) -> Option<usize> {
             return Some(6);
         }
         if next.is_ascii_whitespace() {
-            let mut j = 6;
-            for b in rest[6..].bytes() {
+            for (j, b) in (6..).zip(rest[6..].bytes()) {
                 if b == b'>' {
                     return Some(j + 1);
                 }
                 if b == b'<' || b == b'\n' || b == b'\r' {
                     return None;
                 }
-                j += 1;
             }
         }
     }
