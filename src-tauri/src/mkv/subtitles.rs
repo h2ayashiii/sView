@@ -199,16 +199,20 @@ fn escape_srt_text(text: &str) -> String {
 
 /// 先頭が `<font ...>` または `</font>` ならそのバイト長を返す（改行や入れ子の `<` は含まない）
 fn strip_font_tag(rest: &str) -> Option<usize> {
-    if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("</font>") {
+    let bytes = rest.as_bytes();
+    if bytes
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"</font>"))
+    {
         return Some(7);
     }
-    if rest.len() >= 6 && rest[..5].eq_ignore_ascii_case("<font") {
-        let next = rest.as_bytes()[5];
+    if bytes.len() >= 6 && bytes[..5].eq_ignore_ascii_case(b"<font") {
+        let next = bytes[5];
         if next == b'>' {
             return Some(6);
         }
         if next.is_ascii_whitespace() {
-            for (j, b) in (6..).zip(rest[6..].bytes()) {
+            for (j, &b) in (6..).zip(&bytes[6..]) {
                 if b == b'>' {
                     return Some(j + 1);
                 }
