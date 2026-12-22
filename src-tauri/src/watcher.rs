@@ -34,19 +34,13 @@ pub(crate) fn watched_depth(path: &Path, roots: &[PathBuf]) -> usize {
     roots
         .iter()
         .find_map(|root| {
-            path.strip_prefix(root)
+            let depth = path
+                .strip_prefix(root)
                 .ok()
-                .map(|rel| rel.components().count())
-                .or_else(|| {
-                    #[cfg(windows)]
-                    {
-                        strip_root_ci(path, root)
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        None
-                    }
-                })
+                .map(|rel| rel.components().count());
+            #[cfg(windows)]
+            let depth = depth.or_else(|| strip_root_ci(path, root));
+            depth
         })
         .unwrap_or(1)
 }
