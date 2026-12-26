@@ -2,7 +2,7 @@
 
 ## 設定
 
-右クリックメニューの「設定…」または `⌘ ,`（Windows は `Ctrl` + `,`）で、本体とは別の設定ウィンドウが開きます。項目は「全般」「画像」「動画」「音楽」の 4 つのタブに分けてあり、選んだタブの項目だけを表示します（収まらない分はスクロールします）。開くたびに「全般」から始まるのではなく、前回閉じたときのタブのままです。変更は即座に本体へ反映され、OS の設定フォルダの中の `sview`（Windows: `%APPDATA%\sview`、macOS: `~/Library/Application Support/sview`）にある `settings.json` に保存されます。保存するのは変えた項目だけです（Windows ではファイルを開くたびに別の sView が起動するので、ほかの sView で変えた項目を古い値に戻さないようにしています。ただし、すでに起動している sView には、ほかの sView で変えた設定は次に起動するまで反映されません）。このフォルダ名はアプリの識別子（macOS の bundle ID として使う逆ドメイン名 `io.github.h2ayashiii.sview`）とは切り離してあり、どの OS でも `sview` です。
+右クリックメニューの「設定…」または `⌘ ,`（Windows は `Ctrl` + `,`）で、本体とは別の設定ウィンドウが開きます。項目は「全般」「画像」「動画」「音楽」の 4 つのタブに分けてあり、選んだタブの項目だけを表示します（収まらない分はスクロールします）。開くたびに「全般」から始まるのではなく、前回閉じたときのタブのままです。変更は即座に本体へ反映され、アプリのデータフォルダの中の `sview`（Windows: `%LOCALAPPDATA%\sview`、macOS: `~/Library/Application Support/sview`）にある `settings.json` に保存されます。保存するのは変えた項目だけです（Windows ではファイルを開くたびに別の sView が起動するので、ほかの sView で変えた項目を古い値に戻さないようにしています。ただし、すでに起動している sView には、ほかの sView で変えた設定は次に起動するまで反映されません）。Windows で以前 `%APPDATA%\sview` に保存していた設定・ウィンドウ記録・ログは、起動時に自動で `%LOCALAPPDATA%\sview` へ移行されます（移行先に既にファイルがある場合は上書きしません）。このフォルダ名はアプリの識別子（macOS の bundle ID として使う逆ドメイン名 `io.github.h2ayashiii.sview`）とは切り離してあり、どの OS でも `sview` です。
 
 | タブ | 分類 | 項目 |
 | --- | --- | --- |
@@ -34,7 +34,7 @@ FFmpeg 連携ウィンドウでは、ユーザーが独自に導入した `ffmpe
 
 ## ログ
 
-動作の記録は `settings.json` と同じフォルダの中の `logs`（Windows: `%APPDATA%\sview\logs`、macOS: `~/Library/Application Support/sview/logs`）に `sview.log` として出ます。設定ウィンドウの「ログフォルダを開く」からも辿れます。
+動作の記録は `settings.json` と同じフォルダの中の `logs`（Windows: `%LOCALAPPDATA%\sview\logs`、macOS: `~/Library/Application Support/sview/logs`）に `sview.log` として出ます。設定ウィンドウの「ログフォルダを開く」からも辿れます。
 
 - 2MB ごとにファイルを切り替え、直近 3 本だけ残すので放置しても膨らみません
 - 異常終了（パニック）したときは、その内容とバックトレースもログに残ります
@@ -42,11 +42,11 @@ FFmpeg 連携ウィンドウでは、ユーザーが独自に導入した `ffmpe
 
 ## キャッシュ
 
-sView 自身はキャッシュをディスクに書きませんが、画面の描画に使う OS の WebView が localStorage やキャッシュを置きます。設定やログとは別の場所です。
+sView 自身はキャッシュをディスクに書きませんが、画面の描画に使う OS の WebView が localStorage やキャッシュを置きます。Windows では設定・ウィンドウ記録・ログと同じ `%LOCALAPPDATA%\sview` にまとめて置かれます。
 
 | OS | 置き場所 |
 | --- | --- |
-| Windows | `%LOCALAPPDATA%\sview` |
+| Windows | `%LOCALAPPDATA%\sview`（`EBWebView` フォルダ） |
 | macOS | `~/Library/Caches/io.github.h2ayashiii.sview`、`~/Library/WebKit/io.github.h2ayashiii.sview` |
 
 消してしまっても問題ありません（次回起動時に作り直されます）。macOS だけフォルダ名がアプリの識別子（bundle ID）になっているのは、WKWebView には置き場所を指定する仕組みが無く、OS が bundle ID から決めているためです。

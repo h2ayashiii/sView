@@ -708,6 +708,76 @@ fn merge_settings_overwrites_only_the_given_keys() {
 }
 
 #[test]
+fn migrate_config_dir_moves_files_and_cleans_empty_old_dir() {
+    let base = std::env::temp_dir().join(format!("sview-migrate-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let old_dir = base.join("roaming").join("sview");
+    let new_dir = base.join("local").join("sview");
+    fs::create_dir_all(old_dir.join("logs")).unwrap();
+    fs::write(old_dir.join("settings.json"), r#"{"audioVolume": 50}"#).unwrap();
+    fs::write(old_dir.join("window.json"), r#"{"width": 800}"#).unwrap();
+    fs::write(old_dir.join("logs").join("sview.log"), "old log").unwrap();
+
+    migrate_config_dir(&old_dir, &new_dir);
+
+    assert_eq!(
+        fs::read_to_string(new_dir.join("settings.json")).unwrap(),
+        r#"{"audioVolume": 50}"#
+    );
+    assert_eq!(
+        fs::read_to_string(new_dir.join("window.json")).unwrap(),
+        r#"{"width": 800}"#
+    );
+    assert_eq!(
+        fs::read_to_string(new_dir.join("logs").join("sview.log")).unwrap(),
+        "old log"
+    );
+    assert!(!old_dir.exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn migrate_config_dir_does_not_overwrite_existing_destination() {
+    let base = std::env::temp_dir().join(format!("sview-migrate-keep-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let old_dir = base.join("roaming").join("sview");
+    let new_dir = base.join("local").join("sview");
+    fs::create_dir_all(old_dir.join("logs")).unwrap();
+    fs::create_dir_all(new_dir.join("logs")).unwrap();
+    fs::write(old_dir.join("settings.json"), r#"{"audioVolume": 10}"#).unwrap();
+    fs::write(new_dir.join("settings.json"), r#"{"audioVolume": 90}"#).unwrap();
+    fs::write(old_dir.join("window.json"), r#"{"width": 640}"#).unwrap();
+    fs::write(old_dir.join("logs").join("sview.log"), "old log").unwrap();
+    fs::write(new_dir.join("logs").join("sview.log"), "new log").unwrap();
+
+    migrate_config_dir(&old_dir, &new_dir);
+
+    assert_eq!(
+        fs::read_to_string(new_dir.join("settings.json")).unwrap(),
+        r#"{"audioVolume": 90}"#
+    );
+    assert_eq!(
+        fs::read_to_string(new_dir.join("window.json")).unwrap(),
+        r#"{"width": 640}"#
+    );
+    assert_eq!(
+        fs::read_to_string(new_dir.join("logs").join("sview.log")).unwrap(),
+        "new log"
+    );
+    // 移行先に既にあったファイルは旧フォルダに残るため、フォルダごと消さない
+    assert!(old_dir.join("settings.json").exists());
+    assert!(old_dir.join("logs").join("sview.log").exists());
+    assert!(!old_dir.join("window.json").exists());
+
+    // 同一ディレクトリを指定した場合は何もしない
+    migrate_config_dir(&new_dir, &new_dir);
+    assert!(new_dir.join("settings.json").exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
 fn natural_sort_orders_numbers_numerically() {
     let mut v = vec!["img10.png", "img2.png", "img1.png", "IMG3.png"];
     v.sort_by(|a, b| natural_cmp(a, b));

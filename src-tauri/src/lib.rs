@@ -33,8 +33,8 @@ use crate::platform::macos::{mac_pointer, mac_sizing};
 #[cfg(target_os = "windows")]
 use crate::platform::windows::win_sizing;
 #[cfg(target_os = "windows")]
-use crate::settings::CONFIG_DIR_NAME;
-use crate::settings::fits_window_to_image;
+use crate::settings::config_dir;
+use crate::settings::{fits_window_to_image, migrate_legacy_config};
 use crate::state::{
     AspectLock, FolderWatcher, PendingPosition, StartupFile, StartupListing, WindowKind, WindowSlot,
 };
@@ -59,7 +59,7 @@ pub(crate) fn startup_file_from_args() -> Option<String> {
 /// None を返して既定の挙動に任せる
 #[cfg(target_os = "windows")]
 pub(crate) fn webview_data_dir(app: &AppHandle) -> Option<PathBuf> {
-    Some(app.path().local_data_dir().ok()?.join(CONFIG_DIR_NAME))
+    config_dir(app).ok()
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -358,6 +358,10 @@ pub fn run() {
             _ => {}
         })
         .setup(|app| {
+            // 旧 %APPDATA%\sview に残っている設定・ログを %LOCALAPPDATA%\sview へ移してから
+            // ログ初期化や設定読み込みを行う（Windows のみ）
+            migrate_legacy_config(app.handle());
+
             // ログの出力先が AppHandle 依存なので、ここで初めて登録できる。
             // 失敗してもアプリは起動させる（ログが無いだけで機能は使える）
             if let Err(e) = init_logging(app.handle()) {

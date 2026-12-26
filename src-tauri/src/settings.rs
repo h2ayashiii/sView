@@ -5,19 +5,106 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::webview_options;
 
-/// 設定と window.json を置くフォルダ名。
-/// Tauri の app_config_dir() は identifier（bundle ID）をそのままフォルダ名にするが、
+/// 設定と window.json・ログ（および Windows の WebView2 データ）を置くフォルダ名。
+/// Tauri の app_local_data_dir() は identifier（bundle ID）をそのままフォルダ名にするが、
 /// 逆ドメイン名がそのまま見えるのは分かりにくいので、ここは短い名前に固定する
 pub(crate) const CONFIG_DIR_NAME: &str = "sview";
 
-/// 設定ファイル類を置くフォルダ（OS の設定フォルダ / sview）
+/// 設定・ログ・window.json・WebView2 データ（Windows）をまとめて置くフォルダ。
+/// Windows: `%LOCALAPPDATA%\sview`、macOS: `~/Library/Application Support/sview`
 pub(crate) fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
-        .config_dir()
-        .map_err(|e| format!("設定フォルダを取得できません: {e}"))?;
+        .local_data_dir()
+        .map_err(|e| format!("アプリのデータフォルダを取得できません: {e}"))?;
     Ok(dir.join(CONFIG_DIR_NAME))
 }
+
+/// 移行元のファイルを、移行先にまだ存在しないときだけ移動する。
+/// 異なるボリューム間で rename に失敗した場合は一時ファイル経由でコピーしてから元を消す
+fn move_file_if_missing(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    if !src.is_file() || dst.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(true);
+    }
+    let tmp = dst.with_file_name(format!(
+        ".{}.{}.tmp",
+        dst.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("migrate"),
+        std::process::id()
+    ));
+    if let Err(e) = fs::copy(src, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // 並行起動した別プロセスが先に移行先を作っていたら上書きせずに破棄する
+    if dst.exists() {
+        let _ = fs::remove_file(&tmp);
+        return Ok(false);
+    }
+    match fs::rename(&tmp, dst) {
+        Ok(()) => {
+            let _ = fs::remove_file(src);
+            Ok(true)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// 旧フォルダ（Windows の `%APPDATA%\sview`）から新フォルダ（`%LOCALAPPDATA%\sview`）へ
+/// 設定・window.json・ログを移行する。移行先に既にあるファイルは上書きしない。
+/// 移動の結果、旧フォルダが空になれば削除する
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn migrate_config_dir(old_dir: &Path, new_dir: &Path) {
+    if old_dir == new_dir || !old_dir.is_dir() {
+        return;
+    }
+    for name in ["settings.json", "window.json"] {
+        let _ = move_file_if_missing(&old_dir.join(name), &new_dir.join(name));
+    }
+    let old_logs = old_dir.join("logs");
+    if old_logs.is_dir() {
+        let new_logs = new_dir.join("logs");
+        if let Ok(entries) = fs::read_dir(&old_logs) {
+            for entry in entries.flatten() {
+                let src = entry.path();
+                if src.is_file() {
+                    let dst = new_logs.join(entry.file_name());
+                    let _ = move_file_if_missing(&src, &dst);
+                }
+            }
+        }
+        // 中身が空のときだけ消す（残っているファイルがあればそのままにする）
+        let _ = fs::remove_dir(&old_logs);
+    }
+    let _ = fs::remove_dir(old_dir);
+}
+
+/// 起動時に旧 `%APPDATA%\sview` から `%LOCALAPPDATA%\sview` へ設定類を移行する（Windows のみ）。
+/// macOS では config_dir と local_data_dir が同じ `~/Library/Application Support` なので不要
+#[cfg(target_os = "windows")]
+pub(crate) fn migrate_legacy_config(app: &AppHandle) {
+    let (Ok(old_base), Ok(new_base)) = (app.path().config_dir(), app.path().local_data_dir())
+    else {
+        return;
+    };
+    migrate_config_dir(
+        &old_base.join(CONFIG_DIR_NAME),
+        &new_base.join(CONFIG_DIR_NAME),
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn migrate_legacy_config(_app: &AppHandle) {}
 
 /// 設定ファイルから文字列項目を 1 つ読む（Rust 側から設定を参照する用）
 pub(crate) fn settings_value(app: &AppHandle, key: &str) -> Option<String> {
@@ -36,7 +123,7 @@ pub(crate) fn fits_window_to_image(app: &AppHandle) -> bool {
     )
 }
 
-/// 設定ファイルの置き場所（OS の設定フォルダ / sview / settings.json）
+/// 設定ファイルの置き場所（アプリのデータフォルダ / sview / settings.json）
 pub(crate) fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(config_dir(app)?.join("settings.json"))
 }
