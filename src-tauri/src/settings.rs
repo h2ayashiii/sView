@@ -5,17 +5,18 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::webview_options;
 
-/// 設定と window.json を置くフォルダ名。
-/// Tauri の app_config_dir() は identifier（bundle ID）をそのままフォルダ名にするが、
+/// 設定と window.json・ログ（および Windows の WebView2 データ）を置くフォルダ名。
+/// Tauri の app_local_data_dir() は identifier（bundle ID）をそのままフォルダ名にするが、
 /// 逆ドメイン名がそのまま見えるのは分かりにくいので、ここは短い名前に固定する
 pub(crate) const CONFIG_DIR_NAME: &str = "sview";
 
-/// 設定ファイル類を置くフォルダ（OS の設定フォルダ / sview）
+/// 設定・ログ・window.json・WebView2 データ（Windows）をまとめて置くフォルダ。
+/// Windows: `%LOCALAPPDATA%\sview`、macOS: `~/Library/Application Support/sview`
 pub(crate) fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
-        .config_dir()
-        .map_err(|e| format!("設定フォルダを取得できません: {e}"))?;
+        .local_data_dir()
+        .map_err(|e| format!("アプリのデータフォルダを取得できません: {e}"))?;
     Ok(dir.join(CONFIG_DIR_NAME))
 }
 
@@ -36,7 +37,7 @@ pub(crate) fn fits_window_to_image(app: &AppHandle) -> bool {
     )
 }
 
-/// 設定ファイルの置き場所（OS の設定フォルダ / sview / settings.json）
+/// 設定ファイルの置き場所（アプリのデータフォルダ / sview / settings.json）
 pub(crate) fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(config_dir(app)?.join("settings.json"))
 }

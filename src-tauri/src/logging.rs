@@ -5,8 +5,8 @@ use tauri::AppHandle;
 
 use crate::settings::config_dir;
 
-/// ログの置き場所（設定フォルダ / sview / logs）。
-/// settings.json と同じ場所にまとめて、バグ報告のときに 1 箇所を見れば済むようにする
+/// ログの置き場所（アプリのデータフォルダ / sview / logs）。
+/// settings.json や WebView2 データと同じ場所にまとめて、確認・報告のときに 1 箇所を見れば済むようにする
 pub(crate) fn log_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(config_dir(app)?.join("logs"))
 }
