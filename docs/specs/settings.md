@@ -2,7 +2,7 @@
 
 ## 設定
 
-右クリックメニューの「設定…」または `⌘ ,`（Windows は `Ctrl` + `,`）で、本体とは別の設定ウィンドウが開きます。項目は「全般」「画像」「動画」「音楽」の 4 つのタブに分けてあり、選んだタブの項目だけを表示します（収まらない分はスクロールします）。開くたびに「全般」から始まるのではなく、前回閉じたときのタブのままです。変更は即座に本体へ反映され、アプリのデータフォルダの中の `sview`（Windows: `%LOCALAPPDATA%\sview`、macOS: `~/Library/Application Support/sview`）にある `settings.json` に保存されます。保存するのは変えた項目だけです（Windows ではファイルを開くたびに別の sView が起動するので、ほかの sView で変えた項目を古い値に戻さないようにしています。ただし、すでに起動している sView には、ほかの sView で変えた設定は次に起動するまで反映されません）。Windows で以前 `%APPDATA%\sview` に保存していた設定・ウィンドウ記録・ログは、起動時に自動で `%LOCALAPPDATA%\sview` へ移行されます（移行先に既にファイルがある場合は上書きしません）。このフォルダ名はアプリの識別子（macOS の bundle ID として使う逆ドメイン名 `io.github.h2ayashiii.sview`）とは切り離してあり、どの OS でも `sview` です。
+右クリックメニューの「設定…」または `⌘ ,`（Windows は `Ctrl` + `,`）で、本体とは別の設定ウィンドウが開きます。項目は「全般」「画像」「動画」「音楽」の 4 つのタブに分けてあり、選んだタブの項目だけを表示します（収まらない分はスクロールします）。開くたびに「全般」から始まるのではなく、前回閉じたときのタブのままです。変更は即座に本体へ反映され、アプリのデータフォルダの中の `sview`（Windows: `%LOCALAPPDATA%\sview`、macOS: `~/Library/Application Support/sview`）にある `settings.json` に保存されます。保存するのは変えた項目だけです（Windows ではファイルを開くたびに別の sView が起動するので、ほかの sView で変えた項目を古い値に戻さないようにしています。ただし、すでに起動している sView には、ほかの sView で変えた設定は次に起動するまで反映されません）。Windows で以前 `%APPDATA%\sview` に保存していた設定・ウィンドウ記録・ログは、起動時に自動で `%LOCALAPPDATA%\sview` へ移行されます（移行先に既にファイルがある場合は上書きしません）。このフォルダ名はアプリの識別子（macOS の bundle ID として使う逆ドメイン名 `app.sview`）とは切り離してあり、どの OS でも `sview` です。
 
 | タブ | 分類 | 項目 |
 | --- | --- | --- |
@@ -47,6 +47,6 @@ sView 自身はキャッシュをディスクに書きませんが、画面の�
 | OS | 置き場所 |
 | --- | --- |
 | Windows | `%LOCALAPPDATA%\sview`（`EBWebView` フォルダ） |
-| macOS | `~/Library/Caches/io.github.h2ayashiii.sview`、`~/Library/WebKit/io.github.h2ayashiii.sview` |
+| macOS | `~/Library/Caches/app.sview`、`~/Library/WebKit/app.sview` |
 
 消してしまっても問題ありません（次回起動時に作り直されます）。macOS だけフォルダ名がアプリの識別子（bundle ID）になっているのは、WKWebView には置き場所を指定する仕組みが無く、OS が bundle ID から決めているためです。
