@@ -1,4 +1,4 @@
-﻿; sView の NSIS インストーラーフック。
+; sView の NSIS インストーラーフック。
 ; tauri.conf.json の bundle.windows.nsis.installerHooks から読み込まれ、
 ; tauri のテンプレートが生成する installer.nsi に !include される。
 ;
@@ -34,7 +34,7 @@
   ${AndIf} ${FileExists} "$1\uninstall.exe"
     DetailPrint "Removing the previous per-user installation..."
     ; _?= を付けるとアンインストーラーが自身を temp にコピーせず同期実行される。
-    ; /S はサイレント実行。設定ファイル（%APPDATA%\sview）は消えない。
+    ; /S はサイレント実行。設定ファイル（%LOCALAPPDATA%\sview）は消えない。
     ; HKCU の UninstallString は未検証のため実行には使わず、パスをクォートして直接実行する。
     ExecWait '"$1\uninstall.exe" /S _?=$1' $0
     ${If} $0 == 0

@@ -9,7 +9,8 @@ globs: "src-tauri/src/lib.rs, src-tauri/src/platform/*.rs, src-tauri/src/logging
   them from the same config in `setup()`. That detour exists only so `data_directory()` can be set:
   on Windows an unspecified WebView2 user-data folder is created next to the exe
   (`C:\Program Files\sView\sview.exe.WebView2`) and the app fails to start. It is pointed at
-  `%LOCALAPPDATA%\sview` (`webview_data_dir()`). macOS (WKWebView) cannot set it — the OS derives
+  `%LOCALAPPDATA%\sview` (`webview_data_dir()` → `config_dir()`, sharing the folder with
+  `settings.json`, `window.json`, and `logs/`). macOS (WKWebView) cannot set it — the OS derives
   `~/Library/WebKit/<bundle id>` and `~/Library/Caches/<bundle id>` from the identifier — so it
   returns `None` there. All window builders go through `webview_options()`, which sets that folder and,
   on Windows, `additional_browser_args(WEBVIEW2_BROWSER_ARGS)`: wry's defaults
