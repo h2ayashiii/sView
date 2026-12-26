@@ -363,8 +363,8 @@ fn mp4_video_section(title: String, trak: &ParsedTrack<'_>) -> InfoSection {
     let display = (trak.display.0 as u64, trak.display.1 as u64);
     let seconds = trak.duration as f64 / trak.timescale as f64;
     let (count, bytes) = sample_stats(trak.stbl);
-    let fps = (count > 1 && seconds > 0.0).then(|| count as f64 / seconds);
-    let bitrate = (bytes > 0 && seconds > 0.0).then(|| bytes as f64 * 8.0 / seconds);
+    let fps = (count > 1 && seconds > 0.0).then_some(count as f64 / seconds);
+    let bitrate = (bytes > 0 && seconds > 0.0).then_some(bytes as f64 * 8.0 / seconds);
     // colr（nclx / nclc）: colour_type(4) + primaries(2) + transfer(2) + matrix(2)
     let colr =
         find_box(children, b"colr").filter(|c| matches!(c.get(..4), Some(b"nclx" | b"nclc")));
@@ -453,7 +453,7 @@ fn mp4_audio_section(title: String, trak: &ParsedTrack<'_>) -> InfoSection {
     s.opt(
         "ビットレート",
         (bytes > 0 && seconds > 0.0)
-            .then(|| bytes as f64 * 8.0 / seconds)
+            .then_some(bytes as f64 * 8.0 / seconds)
             .and_then(format_bitrate),
     );
     s.opt("言語", language(trak.language.as_deref()));
