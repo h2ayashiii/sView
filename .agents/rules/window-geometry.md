@@ -8,7 +8,7 @@ globs: "src-tauri/src/window.rs, src-tauri/src/state.rs, src-tauri/src/platform/
 - Both `settings.json` and `window.json` live in `local_data_dir()/sview` (`config_dir()` /
   `CONFIG_DIR_NAME` in `settings.rs`), **not** in Tauri's `app_local_data_dir()` — the folder name
   is deliberately kept independent of the bundle identifier. On Windows this shares `%LOCALAPPDATA%\sview`
-  with WebView2's data directory. "Reset to defaults" only touches `settings.json`.
+  with WebView2's data directory; legacy `%APPDATA%\sview` files are migrated on startup. "Reset to defaults" only touches `settings.json`.
   `window.json` holds size and position, and **both are restored in both size modes** — a window
   opened **with a file** reopens where and how that slot was left. `place_window` shrinks the size
   (`within_limit`, keeps the ratio) to `SCREEN_RATIO` of the target monitor's work area
